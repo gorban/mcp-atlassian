@@ -59,6 +59,22 @@ describe('ErrorHandler', () => {
       expect((result.content[0] as { text: string }).text).toContain('**Retryable**: No');
     });
 
+    it('recommends a personal access token for Jira Server authentication failures', () => {
+      const error = {
+        isAxiosError: true,
+        deployment: 'server',
+        response: { status: 401, data: null },
+        message: 'Unauthorized',
+      } as AxiosError & { deployment: 'server' };
+
+      const result = createEnhancedError(error, mockContext);
+
+      const text = (result.content[0] as { text: string }).text;
+      expect(text).toContain('personal access token');
+      expect(text).not.toContain('ATLASSIAN_EMAIL');
+      expect(text).not.toContain('id.atlassian.com');
+    });
+
     it('should handle Axios 403 error', () => {
       const axiosError = {
         isAxiosError: true,

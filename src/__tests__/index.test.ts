@@ -14,6 +14,8 @@ vi.mock('@modelcontextprotocol/sdk/server/stdio.js', () => ({
 
 vi.mock('../utils/http-client.js', () => ({
   createAtlassianClient: vi.fn(() => ({ defaults: { baseURL: 'https://test.atlassian.net' } })),
+  createJiraClient: vi.fn(() => ({ defaults: { baseURL: 'https://test.atlassian.net' } })),
+  getJiraDeployment: vi.fn(() => process.env.JIRA_DEPLOYMENT ?? 'cloud'),
 }));
 
 vi.mock('../confluence/handlers.js', () => ({
@@ -96,6 +98,7 @@ describe('AtlassianMCPServer Module', () => {
       ATLASSIAN_BASE_URL: 'https://test.atlassian.net',
       ATLASSIAN_EMAIL: 'test@example.com',
       ATLASSIAN_API_TOKEN: 'test-token',
+      JIRA_DEPLOYMENT: 'cloud',
     };
     vi.resetModules();
     vi.clearAllMocks();
@@ -121,16 +124,27 @@ describe('AtlassianMCPServer Module', () => {
     await import('../index.js');
 
     const { Server } = await import('@modelcontextprotocol/sdk/server/index.js');
-    const { createAtlassianClient } = await import('../utils/http-client.js');
+    const { createAtlassianClient, createJiraClient } = await import('../utils/http-client.js');
     const { ConfluenceHandlers } = await import('../confluence/handlers.js');
     const { JiraHandlers } = await import('../jira/handlers.js');
 
     expect(Server).toHaveBeenCalled();
     expect(createAtlassianClient).toHaveBeenCalled();
-    expect(ConfluenceHandlers).toHaveBeenCalled();
-    expect(JiraHandlers).toHaveBeenCalled();
+    expect(createJiraClient).toHaveBeenCalled();
+    expect(ConfluenceHandlers).toHaveBeenCalledWith(
+      vi.mocked(createAtlassianClient).mock.results[0].value
+    );
+    expect(JiraHandlers).toHaveBeenCalledWith(vi.mocked(createJiraClient).mock.results[0].value);
 
     consoleSpy.mockRestore();
+  });
+
+  it('starts in server mode without an email', async () => {
+    process.env.JIRA_DEPLOYMENT = 'server';
+    delete process.env.ATLASSIAN_EMAIL;
+    await expect(import('../index.js')).resolves.toBeDefined();
+    const { JiraHandlers } = await import('../jira/handlers.js');
+    expect(JiraHandlers).toHaveBeenCalled();
   });
 
   it('should set up tools from both Confluence and Jira', async () => {

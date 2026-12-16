@@ -1,4 +1,5 @@
 import winston from 'winston';
+import axios from 'axios';
 
 // Define log levels
 export enum LogLevel {
@@ -82,6 +83,16 @@ if (logger.transports?.length === 0) {
 export class Logger {
   private static sanitizeContext(context: LogContext): LogContext {
     const sanitized = { ...context };
+
+    // Axios errors contain request config, including Authorization headers.
+    // Do not serialize the error, message, or stack from an authenticated request.
+    if (axios.isAxiosError(sanitized.error)) {
+      const status = sanitized.error.response?.status;
+      const message = `HTTP request failed${status ? ` (${status})` : ''}`;
+      sanitized.error = new Error(message);
+      if ('errorMessage' in sanitized) sanitized.errorMessage = message;
+      if ('errorStack' in sanitized) sanitized.errorStack = sanitized.error.stack;
+    }
 
     // Remove sensitive data
     if (sanitized.metadata) {

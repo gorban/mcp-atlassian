@@ -204,13 +204,15 @@ export interface JiraIssueCreatePayload {
     project: { key: string };
     issuetype: { name: string };
     summary: string;
-    description?: {
-      type: 'doc';
-      version: 1;
-      content: AdfNode[];
-    };
+    description?:
+      | string
+      | {
+          type: 'doc';
+          version: 1;
+          content: AdfNode[];
+        };
     priority?: { name: string };
-    assignee?: { accountId: string };
+    assignee?: { accountId: string } | { name: string };
     labels?: string[];
     components?: { name: string }[];
     [key: string]: unknown;
@@ -227,11 +229,13 @@ export interface AddJiraCommentArgs {
 }
 
 export interface JiraCommentPayload {
-  body: {
-    type: 'doc';
-    version: 1;
-    content: AdfNode[];
-  };
+  body:
+    | string
+    | {
+        type: 'doc';
+        version: 1;
+        content: AdfNode[];
+      };
   visibility?: {
     type: 'group' | 'role';
     value: string;
@@ -305,21 +309,26 @@ export interface GetJiraSprintArgs {
 export interface GetMyTasksInCurrentSprintArgs {
   boardId?: number;
   projectKey?: string;
+  startAt?: number;
+  maxResults?: number;
 }
 
 export interface GetMyOpenIssuesArgs {
   projectKeys?: string[];
   maxResults?: number;
+  startAt?: number;
 }
 
 export interface GetJiraUserArgs {
   username?: string;
+  userKey?: string;
   accountId?: string;
   email?: string;
 }
 
 export interface SearchJiraIssuesByUserArgs {
   username?: string;
+  userKey?: string;
   accountId?: string;
   searchType: 'assignee' | 'reporter' | 'creator' | 'watcher' | 'all';
   projectKeys?: string[];
@@ -332,6 +341,7 @@ export interface SearchJiraIssuesByUserArgs {
 
 export interface ListUserJiraIssuesArgs {
   username?: string;
+  userKey?: string;
   accountId?: string;
   role: 'assignee' | 'reporter' | 'creator';
   projectKeys?: string[];
@@ -344,6 +354,7 @@ export interface ListUserJiraIssuesArgs {
 
 export interface GetUserJiraActivityArgs {
   username?: string;
+  userKey?: string;
   accountId?: string;
   activityType?: 'comments' | 'transitions' | 'all';
   projectKeys?: string[];
@@ -355,6 +366,7 @@ export interface GetUserJiraActivityArgs {
 
 export interface GetUserJiraWorklogArgs {
   username?: string;
+  userKey?: string;
   accountId?: string;
   startDate?: string;
   endDate?: string;
@@ -544,6 +556,8 @@ export interface JiraProject {
 export interface JiraUser {
   self: string;
   accountId: string;
+  name?: string;
+  key?: string;
   emailAddress?: string;
   displayName: string;
   active: boolean;

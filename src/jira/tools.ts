@@ -4,7 +4,7 @@ export const jiraTools: Tool[] = [
   {
     name: 'get_jira_current_user',
     description:
-      'Get details of the authenticated Jira user. Returns information about the current user including account ID, display name, email, and avatar URLs.',
+      'Get details of the authenticated current user, including Cloud account ID or Server username and key, display name, email, and avatar URLs.',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -13,13 +13,17 @@ export const jiraTools: Tool[] = [
   {
     name: 'get_jira_user',
     description:
-      'Get details for a specific Jira user by username, account ID, or email. Returns user profile information.',
+      'Get details for a specific Jira user by Cloud account ID or Server username or userKey. Email lookup is unavailable.',
     inputSchema: {
       type: 'object',
       properties: {
         username: {
           type: 'string',
-          description: 'The username to search for.',
+          description: 'Server username, or Cloud display name to search for.',
+        },
+        userKey: {
+          type: 'string',
+          description: 'Jira Server user key (not supported on Cloud).',
         },
         accountId: {
           type: 'string',
@@ -27,7 +31,7 @@ export const jiraTools: Tool[] = [
         },
         email: {
           type: 'string',
-          description: 'The email address of the user.',
+          description: 'Email lookup is disabled.',
         },
       },
     },
@@ -41,7 +45,11 @@ export const jiraTools: Tool[] = [
       properties: {
         username: {
           type: 'string',
-          description: 'The username of the user (alternative to accountId).',
+          description: 'The Server username or Cloud display name (alternative to accountId).',
+        },
+        userKey: {
+          type: 'string',
+          description: 'Jira Server user key (not supported on Cloud).',
         },
         accountId: {
           type: 'string',
@@ -77,6 +85,10 @@ export const jiraTools: Tool[] = [
           description: 'The starting index for pagination. Default is 0.',
           default: 0,
         },
+        nextPageToken: {
+          type: 'string',
+          description: 'Cloud search cursor; Jira Server requires startAt instead.',
+        },
       },
       required: ['searchType'],
     },
@@ -90,7 +102,11 @@ export const jiraTools: Tool[] = [
       properties: {
         username: {
           type: 'string',
-          description: 'The username of the user (alternative to accountId).',
+          description: 'The Server username or Cloud display name (alternative to accountId).',
+        },
+        userKey: {
+          type: 'string',
+          description: 'Jira Server user key (not supported on Cloud).',
         },
         accountId: {
           type: 'string',
@@ -126,6 +142,10 @@ export const jiraTools: Tool[] = [
           description: 'The starting index for pagination. Default is 0.',
           default: 0,
         },
+        nextPageToken: {
+          type: 'string',
+          description: 'Cloud search cursor; Jira Server requires startAt instead.',
+        },
       },
       required: ['role'],
     },
@@ -133,7 +153,7 @@ export const jiraTools: Tool[] = [
   {
     name: 'get_user_activity_history',
     description:
-      'Get a stream of recent user activity, such as issue comments, status changes, and field updates. Can filter by activity type and project.',
+      'Get a stream of recent user activity, such as issue comments, status changes, and field updates. Can filter by activity type and project. Not implemented for Jira Server.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -175,13 +195,17 @@ export const jiraTools: Tool[] = [
           description: 'The starting index for pagination. Default is 0.',
           default: 0,
         },
+        nextPageToken: {
+          type: 'string',
+          description: 'Cloud search cursor.',
+        },
       },
     },
   },
   {
     name: 'get_user_time_tracking',
     description:
-      'Retrieve time tracking work logs (worklogs) for a specific user. Shows all time entries logged by the user within a date range, useful for timesheet and worklog reporting.',
+      'Retrieve time tracking work logs (worklogs) for a specific user. Shows time entries logged by the user within a date range. Not implemented for Jira Server.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -217,6 +241,10 @@ export const jiraTools: Tool[] = [
           type: 'number',
           description: 'The starting index for pagination. Default is 0.',
           default: 0,
+        },
+        nextPageToken: {
+          type: 'string',
+          description: 'Cloud search cursor.',
         },
       },
     },
@@ -272,6 +300,10 @@ export const jiraTools: Tool[] = [
             'A comma-separated list of fields to include for each issue in the response. By default, it returns all fields (`*all`).',
           default: '*all',
         },
+        nextPageToken: {
+          type: 'string',
+          description: 'Cloud search cursor; Jira Server requires startAt instead.',
+        },
       },
       required: ['jql'],
     },
@@ -323,7 +355,7 @@ export const jiraTools: Tool[] = [
         },
         assignee: {
           type: 'string',
-          description: 'The Atlassian account ID of the user to whom the issue should be assigned.',
+          description: 'The assignee’s Cloud account ID or Jira Server username.',
         },
         labels: {
           type: 'array',
@@ -446,7 +478,7 @@ export const jiraTools: Tool[] = [
   {
     name: 'get_sprint_details',
     description:
-      'Get comprehensive details about a specific sprint including its name, start/end dates, goals, and all issues included in the sprint.',
+      'Get sprint details and up to 100 issues. Jira Server reports issuesTruncated when more issues exist; search JQL to paginate them.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -467,11 +499,25 @@ export const jiraTools: Tool[] = [
       properties: {
         boardId: {
           type: 'number',
-          description: 'Optional board ID to get sprint-specific information.',
+          description:
+            'Optional board ID to get sprint-specific information; unsupported on Jira Server.',
         },
         projectKey: {
           type: 'string',
           description: 'Optional project key to filter issues (e.g., "PROJ").',
+        },
+        startAt: {
+          type: 'number',
+          description: 'The starting issue index. Default is 0.',
+          default: 0,
+          minimum: 0,
+        },
+        maxResults: {
+          type: 'number',
+          description: 'Maximum issues per page. Default is 100.',
+          default: 100,
+          minimum: 1,
+          maximum: 100,
         },
       },
     },
@@ -494,6 +540,12 @@ export const jiraTools: Tool[] = [
           default: 50,
           minimum: 1,
           maximum: 100,
+        },
+        startAt: {
+          type: 'number',
+          description: 'The starting issue index. Default is 0.',
+          default: 0,
+          minimum: 0,
         },
       },
     },

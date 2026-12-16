@@ -10,7 +10,7 @@ import {
   ListToolsRequestSchema,
   CallToolResult,
 } from '@modelcontextprotocol/sdk/types.js';
-import { createAtlassianClient } from './utils/http-client.js';
+import { createAtlassianClient, createJiraClient, getJiraDeployment } from './utils/http-client.js';
 import { confluenceTools } from './confluence/tools.js';
 import { jiraTools } from './jira/tools.js';
 import { ConfluenceHandlers } from './confluence/handlers.js';
@@ -64,9 +64,8 @@ class AtlassianMCPServer {
       }
     );
 
-    const client = createAtlassianClient();
-    this.confluenceHandlers = new ConfluenceHandlers(client);
-    this.jiraHandlers = new JiraHandlers(client);
+    this.confluenceHandlers = new ConfluenceHandlers(createAtlassianClient());
+    this.jiraHandlers = new JiraHandlers(createJiraClient());
     this.toolRegistry = new ToolRegistry();
 
     Logger.info('Initializing Atlassian MCP Server', {
@@ -299,7 +298,11 @@ class AtlassianMCPServer {
   }
 }
 
-const requiredEnvVars = ['ATLASSIAN_BASE_URL', 'ATLASSIAN_EMAIL', 'ATLASSIAN_API_TOKEN'];
+const requiredEnvVars = [
+  'ATLASSIAN_BASE_URL',
+  'ATLASSIAN_API_TOKEN',
+  ...(getJiraDeployment() === 'cloud' ? ['ATLASSIAN_EMAIL'] : []),
+];
 for (const envVar of requiredEnvVars) {
   if (!process.env[envVar]) {
     Logger.error(`Missing required environment variable: ${envVar}`);

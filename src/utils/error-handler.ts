@@ -129,12 +129,18 @@ function analyzeAxiosError(error: AxiosError, context: ErrorContext): EnhancedEr
         type: 'authentication',
         message: 'Authentication failed',
         details: 'Your API credentials are invalid or have expired',
-        suggestions: [
-          'Check that ATLASSIAN_API_TOKEN is set correctly',
-          'Verify ATLASSIAN_EMAIL matches your Atlassian account',
-          'Generate a new API token from https://id.atlassian.com/manage-profile/security/api-tokens',
-          'Ensure your API token has not expired',
-        ],
+        suggestions:
+          context.component === 'jira' && 'deployment' in error && error.deployment === 'server'
+            ? [
+                'Check that ATLASSIAN_API_TOKEN contains a valid Jira Server personal access token',
+                'Ensure your Jira personal access token has not expired or been revoked',
+              ]
+            : [
+                'Check that ATLASSIAN_API_TOKEN is set correctly',
+                'Verify ATLASSIAN_EMAIL matches your Atlassian account',
+                'Generate a new API token from https://id.atlassian.com/manage-profile/security/api-tokens',
+                'Ensure your API token has not expired',
+              ],
         retryable: false,
         statusCode: 401,
         context,
