@@ -372,11 +372,211 @@ describe('JiraHandlers', () => {
           priority: { name: 'High' },
         },
       });
+      expect(mockClient.get).not.toHaveBeenCalled();
 
       expect(result.isError).toBeFalsy();
       const data = JSON.parse((result.content[0] as any).text);
       expect(data.key).toBe('TEST-2');
     });
+
+    it('uses the Cloud parent field when create metadata supports it', async () => {
+      (mockClient.get as any).mockResolvedValue({
+        data: {
+          projects: [
+            {
+              key: 'TEST',
+              issuetypes: [
+                {
+                  name: 'Story',
+                  fields: {
+                    parent: { name: 'Parent', schema: { type: 'issuelink', system: 'parent' } },
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      });
+      (mockClient.post as any).mockResolvedValue({ data: { id: '10002', key: 'TEST-2' } });
+
+      const result = await handlers.createJiraIssue({
+        projectKey: 'TEST',
+        issueType: 'Story',
+        summary: 'Story in an epic',
+        customFields: { customfield_99999: 'kept' },
+        ...{ epicKey: 'OTHER-123' },
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(mockClient.get).toHaveBeenCalledOnce();
+      expect(mockClient.get).toHaveBeenCalledWith('/rest/api/3/issue/createmeta', {
+        params: {
+          projectKeys: 'TEST',
+          issuetypeNames: 'Story',
+          expand: 'projects.issuetypes.fields',
+        },
+      });
+      expect(mockClient.post).toHaveBeenCalledOnce();
+      expect(mockClient.post).toHaveBeenCalledWith('/rest/api/3/issue', {
+        fields: {
+          project: { key: 'TEST' },
+          issuetype: { name: 'Story' },
+          summary: 'Story in an epic',
+          parent: { key: 'OTHER-123' },
+          customfield_99999: 'kept',
+        },
+      });
+    });
+
+    it.each(['', '   ', 'test-1', 'TEST', 'TEST-abc', '2TEST-1', 42, null])(
+      'rejects invalid epicKey %s before making requests',
+      async (epicKey) => {
+        const result = await handlers.createJiraIssue({
+          projectKey: 'TEST',
+          issueType: 'Task',
+          summary: 'Task',
+          epicKey,
+        } as any);
+
+        expect(result.isError).toBe(true);
+        expect((result.content[0] as any).text).toContain('epicKey');
+        expect(mockClient.get).not.toHaveBeenCalled();
+        expect(mockClient.post).not.toHaveBeenCalled();
+      }
+    );
+
+    it('rejects a conflicting Cloud parent before creating an issue', async () => {
+      (mockClient.get as any).mockResolvedValue({
+        data: {
+          projects: [
+            {
+              key: 'TEST',
+              issuetypes: [{ name: 'Task', fields: { parent: { name: 'Parent' } } }],
+            },
+          ],
+        },
+      });
+      const result = await handlers.createJiraIssue({
+        projectKey: 'TEST',
+        issueType: 'Task',
+        summary: 'Task',
+        customFields: { parent: { key: 'TEST-99' } },
+        ...{ epicKey: 'TEST-42' },
+      });
+      expect(result.isError).toBe(true);
+      expect(mockClient.post).not.toHaveBeenCalled();
+    });
+
+    it.each(['project', 'issuetype', 'customfield_10106'])(
+      'rejects conflicting %s fields when resolving an epic',
+      async (conflict) => {
+        (mockClient.get as any).mockResolvedValue({
+          data: {
+            projects: [
+              {
+                key: 'TEST',
+                issuetypes: [
+                  {
+                    name: 'Task',
+                    fields: {
+                      parent: { name: 'Parent' },
+                      customfield_10106: {
+                        schema: { custom: 'com.pyxis.greenhopper.jira:gh-epic-link' },
+                      },
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+        });
+        const result = await handlers.createJiraIssue({
+          projectKey: 'TEST',
+          issueType: 'Task',
+          summary: 'Task',
+          epicKey: 'TEST-42',
+          customFields: { [conflict]: 'other' },
+        });
+        expect(result.isError).toBe(true);
+        expect(mockClient.post).not.toHaveBeenCalled();
+      }
+    );
+
+    it('does not create an issue if Cloud metadata does not offer a parent field', async () => {
+      (mockClient.get as any).mockResolvedValue({
+        data: {
+          projects: [{ key: 'TEST', issuetypes: [{ name: 'Task', fields: {} }] }],
+        },
+      });
+      (mockClient.post as any).mockResolvedValue({ data: { id: '10002', key: 'TEST-2' } });
+      const result = await handlers.createJiraIssue({
+        projectKey: 'TEST',
+        issueType: 'Task',
+        summary: 'Task',
+        ...{ epicKey: 'TEST-42' },
+      });
+      expect(mockClient.get).toHaveBeenCalledOnce();
+      expect(result.isError).toBe(true);
+      expect(mockClient.post).not.toHaveBeenCalled();
+    });
+
+    it.each(['resolved', 'rejected'])(
+      'does not create an issue when Cloud metadata fails (%s)',
+      async (failure) => {
+        if (failure === 'resolved') {
+          (mockClient.get as any).mockResolvedValue({
+            status: 403,
+            data: { errorMessages: ['Metadata forbidden'] },
+          });
+        } else {
+          (mockClient.get as any).mockRejectedValue(new Error('Metadata unavailable'));
+        }
+        (mockClient.post as any).mockResolvedValue({ data: { id: '10002', key: 'TEST-2' } });
+        const result = await handlers.createJiraIssue({
+          projectKey: 'TEST',
+          issueType: 'Task',
+          summary: 'Task',
+          ...{ epicKey: 'TEST-42' },
+        });
+        expect(mockClient.get).toHaveBeenCalledOnce();
+        expect(result.isError).toBe(true);
+        expect(mockClient.post).not.toHaveBeenCalled();
+      }
+    );
+
+    it.each(['resolved', 'rejected'])(
+      'does not retry the create POST after a %s failure',
+      async (failure) => {
+        (mockClient.get as any).mockResolvedValue({
+          data: {
+            projects: [
+              {
+                key: 'TEST',
+                issuetypes: [{ name: 'Task', fields: { parent: { name: 'Parent' } } }],
+              },
+            ],
+          },
+        });
+        if (failure === 'resolved') {
+          (mockClient.post as any).mockResolvedValue({
+            status: 400,
+            data: { errorMessages: ['Create rejected'] },
+          });
+        } else {
+          (mockClient.post as any).mockRejectedValue(new Error('Create failed'));
+        }
+
+        const result = await handlers.createJiraIssue({
+          projectKey: 'TEST',
+          issueType: 'Task',
+          summary: 'Task',
+          ...{ epicKey: 'TEST-42' },
+        });
+        expect(mockClient.get).toHaveBeenCalledOnce();
+        expect(mockClient.post).toHaveBeenCalledOnce();
+        expect(result.isError).toBe(true);
+      }
+    );
 
     it('should create issue with assignee', async () => {
       (mockClient.post as any).mockResolvedValue({

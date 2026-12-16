@@ -125,6 +125,128 @@ export class JiraHandlers {
     return this.isServer ? '/rest/api/2' : '/rest/api/3';
   }
 
+  private async _metadataPages(path: string): Promise<Record<string, unknown>[]> {
+    const items: Record<string, unknown>[] = [];
+    let startAt = 0;
+    for (let page = 0; page < 100; page++) {
+      const response = await this.client.get(path, { params: { startAt, maxResults: 100 } });
+      if (this._statusCode(response) >= 400) {
+        throw new Error(
+          `Cannot resolve epic field: ${this._apiErrorText(this._statusCode(response), response.data)}`
+        );
+      }
+      const data = response.data;
+      if (
+        !data ||
+        !Array.isArray(data.values) ||
+        !Number.isInteger(data.total) ||
+        data.total < 0 ||
+        data.startAt !== startAt ||
+        data.values.some(
+          (item: unknown) => !item || typeof item !== 'object' || Array.isArray(item)
+        )
+      ) {
+        throw new Error('Cannot resolve epic field: create metadata pagination is malformed.');
+      }
+      items.push(...data.values);
+      if (items.length >= data.total) return items;
+      if (data.values.length === 0)
+        throw new Error('Cannot resolve epic field: create metadata pagination is incomplete.');
+      startAt += data.values.length;
+    }
+    throw new Error('Cannot resolve epic field: create metadata exceeds the pagination limit.');
+  }
+
+  private async _serverEpicCreateFields(
+    projectKey: string,
+    issueType: string
+  ): Promise<Record<string, unknown>> {
+    const path = `${this.apiPath}/issue/createmeta/${encodeURIComponent(projectKey)}/issuetypes`;
+    const types = (await this._metadataPages(path)).filter((item) => item.name === issueType);
+    if (types.length !== 1 || typeof types[0].id !== 'string' || !/^[0-9]+$/.test(types[0].id)) {
+      throw new Error(
+        `Cannot resolve epic field for ${projectKey} ${issueType}: issue type is missing or ambiguous.`
+      );
+    }
+    const entries = await this._metadataPages(`${path}/${types[0].id}`);
+    const fields: Record<string, unknown> = {};
+    for (const entry of entries) {
+      if (typeof entry.fieldId !== 'string' || Object.hasOwn(fields, entry.fieldId)) {
+        throw new Error('Cannot resolve epic field: create metadata fields are malformed.');
+      }
+      fields[entry.fieldId] = entry;
+    }
+    return fields;
+  }
+
+  private async _epicCreateField(
+    projectKey: string,
+    issueType: string
+  ): Promise<{ field: string; hierarchyFields: string[] }> {
+    let response;
+    try {
+      response = await this.client.get(`${this.apiPath}/issue/createmeta`, {
+        params: {
+          projectKeys: projectKey,
+          issuetypeNames: issueType,
+          expand: 'projects.issuetypes.fields',
+        },
+      });
+    } catch (error) {
+      if (!this.isServer || (error as { response?: { status?: number } })?.response?.status !== 404)
+        throw error;
+      response = { status: 404 };
+    }
+    let fields;
+    if (this.isServer && this._statusCode(response) === 404) {
+      fields = await this._serverEpicCreateFields(projectKey, issueType);
+    } else {
+      if (this._statusCode(response) >= 400) {
+        throw new Error(
+          `Cannot resolve epic field: ${this._apiErrorText(this._statusCode(response), response.data)}`
+        );
+      }
+
+      const projects = response.data?.projects;
+      const matchingProjects = Array.isArray(projects)
+        ? projects.filter((item: { key?: string }) => item?.key === projectKey)
+        : [];
+      const project = matchingProjects.length === 1 ? matchingProjects[0] : undefined;
+      const issueTypes = project?.issuetypes;
+      const matchingTypes = Array.isArray(issueTypes)
+        ? issueTypes.filter((item: { name?: string }) => item?.name === issueType)
+        : [];
+      fields = matchingTypes.length === 1 ? matchingTypes[0]?.fields : undefined;
+    }
+    if (!fields || typeof fields !== 'object' || Array.isArray(fields)) {
+      throw new Error(
+        `Cannot resolve epic field for ${projectKey} ${issueType}: create metadata is missing or ambiguous.`
+      );
+    }
+
+    const hierarchyFields = Object.entries(fields)
+      .filter(([key, value]) => {
+        if (key === 'parent') return true;
+        if (!/^customfield_[0-9]+$/.test(key) || !value || typeof value !== 'object') return false;
+        const field = value as { schema?: { custom?: string } };
+        return field.schema?.custom === 'com.pyxis.greenhopper.jira:gh-epic-link';
+      })
+      .map(([key]) => key);
+    const candidates = Object.entries(fields).filter(([key, value]) => {
+      if (!this.isServer) return key === 'parent' && value != null;
+      if (!/^customfield_[0-9]+$/.test(key) || !value || typeof value !== 'object') return false;
+      const field = value as { schema?: { custom?: string } };
+      return field.schema?.custom === 'com.pyxis.greenhopper.jira:gh-epic-link';
+    });
+    if (candidates.length !== 1) {
+      throw new Error(
+        `Cannot resolve epic field for ${projectKey} ${issueType}: ` +
+          'create metadata must expose exactly one supported epic field. Check the create screen and permissions.'
+      );
+    }
+    return { field: candidates[0][0], hierarchyFields };
+  }
+
   private async _getCurrentUser(): Promise<JiraUser> {
     const response = await this.client.get(`${this.apiPath}/myself`);
     if (this._statusCode(response) >= 400) {
@@ -625,6 +747,7 @@ export class JiraHandlers {
         description,
         priority,
         assignee,
+        epicKey,
         labels,
         components,
         customFields,
@@ -647,6 +770,17 @@ export class JiraHandlers {
       });
       if (!summaryValidation.isValid)
         return createValidationError(summaryValidation.errors, 'createJiraIssue', 'jira');
+
+      let sanitizedEpicKey: string | undefined;
+      if (epicKey !== undefined) {
+        const validation = validateString(epicKey, 'epicKey', {
+          required: true,
+          pattern: ISSUE_KEY_PATTERN,
+        });
+        if (!validation.isValid)
+          return createValidationError(validation.errors, 'createJiraIssue', 'jira');
+        sanitizedEpicKey = validation.sanitizedValue;
+      }
 
       const issueData: JiraIssueCreatePayload = {
         fields: {
@@ -703,6 +837,26 @@ export class JiraHandlers {
 
       if (components && components.length > 0) {
         issueData.fields.components = components.map((name) => ({ name }));
+      }
+
+      if (sanitizedEpicKey !== undefined) {
+        const { field: epicField, hierarchyFields } = await this._epicCreateField(
+          projectKeyValidation.sanitizedValue,
+          issueTypeValidation.sanitizedValue
+        );
+        if (
+          customFields &&
+          ['parent', 'project', 'issuetype', ...hierarchyFields].some((field) =>
+            Object.hasOwn(customFields, field)
+          )
+        ) {
+          return createValidationError(
+            ['epicKey conflicts with a hierarchy field in customFields'],
+            'createJiraIssue',
+            'jira'
+          );
+        }
+        issueData.fields[epicField] = this.isServer ? sanitizedEpicKey : { key: sanitizedEpicKey };
       }
 
       if (customFields) {

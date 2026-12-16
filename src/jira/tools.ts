@@ -425,6 +425,11 @@ export const jiraTools: Tool[] = [
           type: 'string',
           description: 'The assignee’s Cloud account ID or Jira Server username.',
         },
+        epicKey: {
+          type: 'string',
+          description:
+            'Optional Jira epic issue key (e.g., "PROJ-123"). The issue is created under this epic, or creation fails if the epic field is unavailable.',
+        },
         labels: {
           type: 'array',
           items: { type: 'string' },

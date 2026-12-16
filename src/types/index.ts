@@ -186,6 +186,7 @@ export interface CreateJiraIssueArgs {
   description?: string;
   priority?: string;
   assignee?: string;
+  epicKey?: string;
   labels?: string[];
   components?: string[];
   customFields?: Record<string, unknown>;

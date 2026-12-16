@@ -267,10 +267,17 @@ Issue comment previews may not be the first comments in history; use
     "issueType": "Task",
     "summary": "Implement new feature",
     "description": "Detailed description here",
-    "priority": "Medium"
+    "priority": "Medium",
+    "epicKey": "PROJ-123"
   }
 }
 ```
+
+`epicKey` is optional. When supplied, the server resolves the epic field from
+the target project and issue type's create metadata and sets it in the create
+request. If that field is unavailable, ambiguous, or conflicts with
+`customFields`, creation fails rather than creating an issue outside the epic.
+Jira must allow the authenticated user to create issues under the specified epic.
 
 ### Get Your Sprint Tasks
 

@@ -14,6 +14,40 @@ function data(result: { content: unknown[] }) {
   return JSON.parse((result.content[0] as { text: string }).text);
 }
 
+function createMetadata(fields: Record<string, unknown>) {
+  return {
+    data: {
+      projects: [{ key: 'P', issuetypes: [{ name: 'Task', fields }] }],
+    },
+  };
+}
+
+const epicLink = {
+  name: 'Epic Link',
+  schema: { type: 'any', custom: 'com.pyxis.greenhopper.jira:gh-epic-link' },
+};
+
+const modernIssueTypesPath = '/rest/api/2/issue/createmeta/UCPLAT/issuetypes';
+const modernFieldsPath = `${modernIssueTypesPath}/8`;
+const modernStory = { id: '8', name: 'Story' };
+const modernEpicLink = { fieldId: 'customfield_10106', ...epicLink, operations: ['set'] };
+const modernIssueArgs = {
+  projectKey: 'UCPLAT',
+  issueType: 'Story',
+  summary: 'Modern metadata',
+  epicKey: 'UCPLAT-42',
+};
+
+function modernPage(startAt: number, total: number, values: unknown[]) {
+  return { data: { startAt, maxResults: 1, total, values } };
+}
+
+function rejectedHttpError(status: number) {
+  return Object.assign(new Error(`HTTP ${status}`), {
+    response: { status, data: { errorMessages: [`HTTP ${status}`] } },
+  });
+}
+
 afterEach(() => {
   delete process.env.JIRA_DEPLOYMENT;
 });
@@ -156,7 +190,7 @@ describe('Jira Server handlers', () => {
 
   it('uses Server plain text and username in issue and comment writes', async () => {
     process.env.JIRA_DEPLOYMENT = 'server';
-    const { post, handlers } = fixture();
+    const { get, post, handlers } = fixture();
     post.mockResolvedValue({ data: { id: '1', key: 'P-1' } });
     await handlers.createJiraIssue({
       projectKey: 'P',
@@ -165,12 +199,395 @@ describe('Jira Server handlers', () => {
       description: 'Details',
       assignee: 'jsmith',
     });
+    expect(get).not.toHaveBeenCalled();
     await handlers.addJiraComment({ issueKey: 'P-1', body: 'Hello' });
     expect(post).toHaveBeenNthCalledWith(1, '/rest/api/2/issue', {
       fields: expect.objectContaining({ description: 'Details', assignee: { name: 'jsmith' } }),
     });
     expect(post).toHaveBeenNthCalledWith(2, '/rest/api/2/issue/P-1/comment', { body: 'Hello' });
   });
+
+  it('discovers the Server Epic Link field for the target project and issue type', async () => {
+    process.env.JIRA_DEPLOYMENT = 'server';
+    const { get, post, handlers } = fixture();
+    get.mockResolvedValue(
+      createMetadata({
+        customfield_10234: epicLink,
+        customfield_99999: { name: 'Other', schema: { type: 'string' } },
+      })
+    );
+    post.mockResolvedValue({ data: { id: '1', key: 'P-1' } });
+
+    const result = await handlers.createJiraIssue({
+      projectKey: 'P',
+      issueType: 'Task',
+      summary: 'S',
+      customFields: { customfield_99999: 'kept' },
+      ...{ epicKey: 'OTHER-123' },
+    });
+
+    expect(result.isError).not.toBe(true);
+    expect(get).toHaveBeenCalledOnce();
+    expect(get).toHaveBeenCalledWith('/rest/api/2/issue/createmeta', {
+      params: { projectKeys: 'P', issuetypeNames: 'Task', expand: 'projects.issuetypes.fields' },
+    });
+    expect(post).toHaveBeenCalledOnce();
+    expect(post).toHaveBeenCalledWith('/rest/api/2/issue', {
+      fields: {
+        project: { key: 'P' },
+        issuetype: { name: 'Task' },
+        summary: 'S',
+        customfield_10234: 'OTHER-123',
+        customfield_99999: 'kept',
+      },
+    });
+  });
+
+  it('rejects an explicit Server Epic Link field when epicKey is also supplied', async () => {
+    process.env.JIRA_DEPLOYMENT = 'server';
+    const { get, post, handlers } = fixture();
+    get.mockResolvedValue(createMetadata({ customfield_10234: epicLink }));
+    const result = await handlers.createJiraIssue({
+      projectKey: 'P',
+      issueType: 'Task',
+      summary: 'S',
+      customFields: { customfield_10234: 'P-99' },
+      ...{ epicKey: 'P-42' },
+    });
+    expect(result.isError).toBe(true);
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['missing fields', createMetadata({})],
+    [
+      'multiple Epic Link fields',
+      createMetadata({ customfield_10234: epicLink, customfield_20345: epicLink }),
+    ],
+    ['missing projects', { data: { projects: [] } }],
+    ['malformed metadata', { data: { projects: null } }],
+    [
+      'wrong project',
+      {
+        data: {
+          projects: [
+            {
+              key: 'OTHER',
+              issuetypes: [{ name: 'Task', fields: { customfield_10234: epicLink } }],
+            },
+          ],
+        },
+      },
+    ],
+    [
+      'wrong issue type',
+      {
+        data: {
+          projects: [
+            { key: 'P', issuetypes: [{ name: 'Bug', fields: { customfield_10234: epicLink } }] },
+          ],
+        },
+      },
+    ],
+  ])('does not create an issue with %s in Server metadata', async (_label, metadata) => {
+    process.env.JIRA_DEPLOYMENT = 'server';
+    const { get, post, handlers } = fixture();
+    get.mockResolvedValue(metadata);
+    post.mockResolvedValue({ data: { id: '1', key: 'P-1' } });
+    const result = await handlers.createJiraIssue({
+      projectKey: 'P',
+      issueType: 'Task',
+      summary: 'S',
+      ...{ epicKey: 'P-42' },
+    });
+    expect(get).toHaveBeenCalledOnce();
+    expect(result.isError).toBe(true);
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it.each(['resolved', 'rejected'])(
+    'does not create an issue when Server metadata fails (%s)',
+    async (failure) => {
+      process.env.JIRA_DEPLOYMENT = 'server';
+      const { get, post, handlers } = fixture();
+      if (failure === 'resolved') {
+        get.mockResolvedValue({ status: 403, data: { errorMessages: ['Metadata forbidden'] } });
+      } else {
+        get.mockRejectedValue(new Error('Metadata unavailable'));
+      }
+      post.mockResolvedValue({ data: { id: '1', key: 'P-1' } });
+      const result = await handlers.createJiraIssue({
+        projectKey: 'P',
+        issueType: 'Task',
+        summary: 'S',
+        ...{ epicKey: 'P-42' },
+      });
+      expect(get).toHaveBeenCalledOnce();
+      expect(result.isError).toBe(true);
+      expect(post).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each(['resolved', 'rejected'])(
+    'uses modern metadata only after a %s legacy 404',
+    async (failure) => {
+      process.env.JIRA_DEPLOYMENT = 'server';
+      const { get, post, handlers } = fixture();
+      if (failure === 'resolved') {
+        get.mockResolvedValueOnce({ status: 404, data: { errorMessages: ['Not found'] } });
+      } else {
+        get.mockRejectedValueOnce(rejectedHttpError(404));
+      }
+      get.mockResolvedValueOnce(modernPage(0, 1, [modernStory]));
+      get.mockResolvedValueOnce(modernPage(0, 1, [modernEpicLink]));
+      post.mockResolvedValue({ data: { id: '1', key: 'UCPLAT-1' } });
+
+      const result = await handlers.createJiraIssue(modernIssueArgs);
+
+      expect(get.mock.calls.map(([url]) => url)).toEqual([
+        '/rest/api/2/issue/createmeta',
+        modernIssueTypesPath,
+        modernFieldsPath,
+      ]);
+      expect(result.isError).not.toBe(true);
+      expect(post).toHaveBeenCalledOnce();
+      expect(post).toHaveBeenCalledWith('/rest/api/2/issue', {
+        fields: {
+          project: { key: 'UCPLAT' },
+          issuetype: { name: 'Story' },
+          summary: 'Modern metadata',
+          customfield_10106: 'UCPLAT-42',
+        },
+      });
+    }
+  );
+
+  it('paginates both modern metadata endpoints before linking the issue', async () => {
+    process.env.JIRA_DEPLOYMENT = 'server';
+    const { get, post, handlers } = fixture();
+    get.mockResolvedValueOnce({ status: 404, data: {} });
+    get.mockResolvedValueOnce(modernPage(0, 2, [{ id: '1', name: 'Task' }]));
+    get.mockResolvedValueOnce(modernPage(1, 2, [modernStory]));
+    get.mockResolvedValueOnce(modernPage(0, 2, [{ fieldId: 'customfield_99999', name: 'Other' }]));
+    get.mockResolvedValueOnce(modernPage(1, 2, [modernEpicLink]));
+    post.mockResolvedValue({ data: { id: '1', key: 'UCPLAT-1' } });
+
+    const result = await handlers.createJiraIssue(modernIssueArgs);
+
+    expect(get.mock.calls.map(([url]) => url)).toEqual([
+      '/rest/api/2/issue/createmeta',
+      modernIssueTypesPath,
+      modernIssueTypesPath,
+      modernFieldsPath,
+      modernFieldsPath,
+    ]);
+    expect(get.mock.calls[2][1]).toEqual(
+      expect.objectContaining({ params: expect.objectContaining({ startAt: 1 }) })
+    );
+    expect(get.mock.calls[4][1]).toEqual(
+      expect.objectContaining({ params: expect.objectContaining({ startAt: 1 }) })
+    );
+    expect(result.isError).not.toBe(true);
+    expect(post).toHaveBeenCalledOnce();
+    expect(post.mock.calls[0][1].fields.customfield_10106).toBe('UCPLAT-42');
+  });
+
+  it.each([
+    ['missing', { id: '1', name: 'Task' }, { id: '2', name: 'Bug' }],
+    ['duplicate', modernStory, { id: '9', name: 'Story' }],
+  ])('does not create with a %s issue type in modern metadata', async (_label, first, second) => {
+    process.env.JIRA_DEPLOYMENT = 'server';
+    const { get, post, handlers } = fixture();
+    get.mockResolvedValueOnce({ status: 404, data: {} });
+    get.mockResolvedValueOnce(modernPage(0, 2, [first]));
+    get.mockResolvedValueOnce(modernPage(1, 2, [second]));
+    post.mockResolvedValue({ data: { id: '1', key: 'UCPLAT-1' } });
+
+    const result = await handlers.createJiraIssue(modernIssueArgs);
+
+    expect(get.mock.calls.map(([url]) => url)).toEqual([
+      '/rest/api/2/issue/createmeta',
+      modernIssueTypesPath,
+      modernIssueTypesPath,
+    ]);
+    expect(result.isError).toBe(true);
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      'missing',
+      { fieldId: 'customfield_99998', name: 'Other' },
+      { fieldId: 'customfield_99999', name: 'Another' },
+    ],
+    ['duplicate', modernEpicLink, { ...modernEpicLink, fieldId: 'customfield_20345' }],
+  ])('does not create with a %s epic field in modern metadata', async (_label, first, second) => {
+    process.env.JIRA_DEPLOYMENT = 'server';
+    const { get, post, handlers } = fixture();
+    get.mockResolvedValueOnce({ status: 404, data: {} });
+    get.mockResolvedValueOnce(modernPage(0, 1, [modernStory]));
+    get.mockResolvedValueOnce(modernPage(0, 2, [first]));
+    get.mockResolvedValueOnce(modernPage(1, 2, [second]));
+    post.mockResolvedValue({ data: { id: '1', key: 'UCPLAT-1' } });
+
+    const result = await handlers.createJiraIssue(modernIssueArgs);
+
+    expect(get.mock.calls.map(([url]) => url)).toEqual([
+      '/rest/api/2/issue/createmeta',
+      modernIssueTypesPath,
+      modernFieldsPath,
+      modernFieldsPath,
+    ]);
+    expect(result.isError).toBe(true);
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['issue types', 'resolved', 403],
+    ['issue types', 'rejected', 404],
+    ['fields', 'resolved', 404],
+    ['fields', 'rejected', 403],
+  ])('does not create when modern metadata %s fails (%s %i)', async (endpoint, failure, status) => {
+    process.env.JIRA_DEPLOYMENT = 'server';
+    const { get, post, handlers } = fixture();
+    get.mockResolvedValueOnce({ status: 404, data: {} });
+    if (endpoint === 'fields') {
+      get.mockResolvedValueOnce(modernPage(0, 1, [modernStory]));
+    }
+    if (failure === 'resolved') {
+      get.mockResolvedValueOnce({ status, data: { errorMessages: ['Metadata unavailable'] } });
+    } else {
+      get.mockRejectedValueOnce(rejectedHttpError(status));
+    }
+    post.mockResolvedValue({ data: { id: '1', key: 'UCPLAT-1' } });
+
+    const result = await handlers.createJiraIssue(modernIssueArgs);
+
+    expect(get.mock.calls.map(([url]) => url)).toEqual([
+      '/rest/api/2/issue/createmeta',
+      modernIssueTypesPath,
+      ...(endpoint === 'fields' ? [modernFieldsPath] : []),
+    ]);
+    expect(result.isError).toBe(true);
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it.each(['issue types', 'fields'])(
+    'does not create when modern metadata %s is malformed',
+    async (endpoint) => {
+      process.env.JIRA_DEPLOYMENT = 'server';
+      const { get, post, handlers } = fixture();
+      get.mockResolvedValueOnce({ status: 404, data: {} });
+      if (endpoint === 'fields') {
+        get.mockResolvedValueOnce(modernPage(0, 1, [modernStory]));
+      }
+      get.mockResolvedValueOnce({ data: { startAt: 0, maxResults: 1, total: 1, values: null } });
+      post.mockResolvedValue({ data: { id: '1', key: 'UCPLAT-1' } });
+
+      const result = await handlers.createJiraIssue(modernIssueArgs);
+
+      expect(get.mock.calls.map(([url]) => url)).toEqual([
+        '/rest/api/2/issue/createmeta',
+        modernIssueTypesPath,
+        ...(endpoint === 'fields' ? [modernFieldsPath] : []),
+      ]);
+      expect(result.isError).toBe(true);
+      expect(post).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each(['issue types', 'fields'])(
+    'does not create when a later modern metadata %s page fails',
+    async (endpoint) => {
+      process.env.JIRA_DEPLOYMENT = 'server';
+      const { get, post, handlers } = fixture();
+      get.mockResolvedValueOnce({ status: 404, data: {} });
+      if (endpoint === 'fields') {
+        get.mockResolvedValueOnce(modernPage(0, 1, [modernStory]));
+        get.mockResolvedValueOnce(modernPage(0, 2, [modernEpicLink]));
+      } else {
+        get.mockResolvedValueOnce(modernPage(0, 2, [modernStory]));
+      }
+      get.mockRejectedValueOnce(rejectedHttpError(403));
+      post.mockResolvedValue({ data: { id: '1', key: 'UCPLAT-1' } });
+
+      const result = await handlers.createJiraIssue(modernIssueArgs);
+
+      expect(get.mock.calls.map(([url]) => url)).toEqual([
+        '/rest/api/2/issue/createmeta',
+        modernIssueTypesPath,
+        ...(endpoint === 'fields' ? [modernFieldsPath, modernFieldsPath] : [modernIssueTypesPath]),
+      ]);
+      expect(result.isError).toBe(true);
+      expect(post).not.toHaveBeenCalled();
+    }
+  );
+
+  it('does not create when modern metadata reveals an explicit Epic Link conflict', async () => {
+    process.env.JIRA_DEPLOYMENT = 'server';
+    const { get, post, handlers } = fixture();
+    get.mockResolvedValueOnce({ status: 404, data: {} });
+    get.mockResolvedValueOnce(modernPage(0, 1, [modernStory]));
+    get.mockResolvedValueOnce(modernPage(0, 1, [modernEpicLink]));
+    post.mockResolvedValue({ data: { id: '1', key: 'UCPLAT-1' } });
+
+    const result = await handlers.createJiraIssue({
+      ...modernIssueArgs,
+      customFields: { customfield_10106: 'UCPLAT-99' },
+    });
+
+    expect(get.mock.calls.map(([url]) => url)).toEqual([
+      '/rest/api/2/issue/createmeta',
+      modernIssueTypesPath,
+      modernFieldsPath,
+    ]);
+    expect(result.isError).toBe(true);
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it.each(['resolved', 'rejected'])(
+    'does not use modern metadata after a %s legacy non-404 failure',
+    async (failure) => {
+      process.env.JIRA_DEPLOYMENT = 'server';
+      const { get, post, handlers } = fixture();
+      if (failure === 'resolved') {
+        get.mockResolvedValueOnce({ status: 403, data: { errorMessages: ['Forbidden'] } });
+      } else {
+        get.mockRejectedValueOnce(rejectedHttpError(403));
+      }
+      post.mockResolvedValue({ data: { id: '1', key: 'UCPLAT-1' } });
+
+      const result = await handlers.createJiraIssue(modernIssueArgs);
+
+      expect(get).toHaveBeenCalledOnce();
+      expect(get.mock.calls[0][0]).toBe('/rest/api/2/issue/createmeta');
+      expect(result.isError).toBe(true);
+      expect(post).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each(['resolved', 'rejected'])(
+    'does not retry the Server create POST after a %s failure',
+    async (failure) => {
+      process.env.JIRA_DEPLOYMENT = 'server';
+      const { get, post, handlers } = fixture();
+      get.mockResolvedValue(createMetadata({ customfield_10234: epicLink }));
+      if (failure === 'resolved') {
+        post.mockResolvedValue({ status: 400, data: { errorMessages: ['Create rejected'] } });
+      } else {
+        post.mockRejectedValue(new Error('Create failed'));
+      }
+      const result = await handlers.createJiraIssue({
+        projectKey: 'P',
+        issueType: 'Task',
+        summary: 'S',
+        ...{ epicKey: 'P-42' },
+      });
+      expect(get).toHaveBeenCalledOnce();
+      expect(post).toHaveBeenCalledOnce();
+      expect(result.isError).toBe(true);
+    }
+  );
 
   it('reports resolved HTTP write failures', async () => {
     process.env.JIRA_DEPLOYMENT = 'server';

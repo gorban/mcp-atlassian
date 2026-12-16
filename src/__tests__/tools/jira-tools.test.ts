@@ -107,6 +107,16 @@ describe('Jira Tools', () => {
       expect(properties).toHaveProperty('description');
     });
 
+    it('exposes epicKey as an optional string for issue creation', () => {
+      const createIssueTool = jiraTools.find((tool) => tool.name === 'create_jira_issue');
+      expect(createIssueTool).toBeDefined();
+      expect(createIssueTool?.inputSchema.properties?.epicKey).toMatchObject({
+        type: 'string',
+        description: expect.any(String),
+      });
+      expect(createIssueTool?.inputSchema.required).not.toContain('epicKey');
+    });
+
     it('should include add_jira_comment', () => {
       const addCommentTool = jiraTools.find((tool) => tool.name === 'add_jira_comment');
 
