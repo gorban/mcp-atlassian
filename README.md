@@ -58,7 +58,9 @@ Configure the MCP server to run a specific reviewed Git commit:
 
 Replace `<COMMIT_SHA>` with a commit containing the Git-install build hook.
 The first launch installs dependencies and builds the server; later launches use
-the npm cache. Update the pinned commit to pick up reviewed changes.
+the npm cache. Update the pinned commit to pick up reviewed changes. npm
+installation scripts run with the MCP server's environment and permissions, so
+use only trusted commits and dependencies.
 
 ### Jira Server fork: local checkout
 
