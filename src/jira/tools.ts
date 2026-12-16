@@ -252,7 +252,7 @@ export const jiraTools: Tool[] = [
   {
     name: 'read_jira_issue',
     description:
-      'Retrieves detailed information about a specific Jira issue, including its fields, status, and transitions. Use this to get the full picture of a single issue.',
+      'Retrieves issue fields, transitions, linked issues, subtasks, and up to 10 bounded comment previews. For complete comment history and full bodies, use list_jira_comments starting at offset 0.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -268,6 +268,74 @@ export const jiraTools: Tool[] = [
         },
       },
       required: ['issueKey'],
+    },
+  },
+  {
+    name: 'list_jira_comments',
+    description:
+      'List a page of issue comments with complete bodies and pagination metadata. Use startAt for subsequent pages on both Server and Cloud. When Jira omits total, isLast is unknown and nextStartAt is only a candidate offset.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        issueKey: { type: 'string', description: 'Jira issue key, for example PROJ-123.' },
+        startAt: {
+          type: 'number',
+          description: 'Zero-based comment offset. Default is 0.',
+          default: 0,
+          minimum: 0,
+        },
+        maxResults: {
+          type: 'number',
+          description: 'Maximum comments per page, from 1 to 100. Default is 50.',
+          default: 50,
+          minimum: 1,
+          maximum: 100,
+        },
+      },
+      required: ['issueKey'],
+    },
+  },
+  {
+    name: 'read_jira_comment',
+    description: 'Read one issue comment with its complete body and existing visibility.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        issueKey: { type: 'string', description: 'Jira issue key, for example PROJ-123.' },
+        commentId: { type: 'string', description: 'Numeric Jira comment ID.' },
+      },
+      required: ['issueKey', 'commentId'],
+    },
+  },
+  {
+    name: 'update_jira_comment',
+    description:
+      'Replace the entire comment body, forwarding the visibility read immediately beforehand when present. The read and update are not atomic; concurrent visibility changes may be lost. Inherited restrictions may cause Jira to reject an update. Server accepts plain text; Cloud accepts text or an ADF document.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        issueKey: { type: 'string', description: 'Jira issue key, for example PROJ-123.' },
+        commentId: { type: 'string', description: 'Numeric Jira comment ID.' },
+        body: {
+          type: ['string', 'object'],
+          description:
+            'Replacement text, or a complete Atlassian Document Format document on Cloud.',
+          anyOf: [
+            { type: 'string', minLength: 1, maxLength: 32767 },
+            {
+              type: 'object',
+              properties: {
+                type: { const: 'doc' },
+                version: { const: 1 },
+                content: { type: 'array', items: { type: 'object' } },
+              },
+              required: ['type', 'version', 'content'],
+            },
+          ],
+        },
+      },
+      required: ['issueKey', 'commentId', 'body'],
+      additionalProperties: false,
     },
   },
   {

@@ -60,11 +60,27 @@ describe('Tool Integration', () => {
           expect(property).toHaveProperty('type');
           expect(property).toHaveProperty('description');
 
-          expect(typeof property.type).toBe('string');
+          const types = Array.isArray(property.type) ? property.type : [property.type];
+          expect(types.length).toBeGreaterThan(0);
+          expect(new Set(types).size).toBe(types.length);
+          for (const type of types) {
+            expect(['string', 'number', 'integer', 'boolean', 'object', 'array', 'null']).toContain(
+              type
+            );
+          }
           expect(typeof property.description).toBe('string');
           expect(property.description.length).toBeGreaterThan(0);
         });
       });
+    });
+
+    it('declares an item schema for Cloud ADF comment content', () => {
+      const update = jiraTools.find((tool) => tool.name === 'update_jira_comment');
+      const body = update?.inputSchema.properties?.body as {
+        anyOf: Array<{ type: string; properties?: { content?: { items?: unknown } } }>;
+      };
+      const adf = body.anyOf.find((option) => option.type === 'object');
+      expect(adf?.properties?.content?.items).toMatchObject({ type: 'object' });
     });
   });
 

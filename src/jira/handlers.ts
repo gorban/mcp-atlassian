@@ -7,6 +7,9 @@ import {
   ListJiraProjectsArgs,
   CreateJiraIssueArgs,
   AddJiraCommentArgs,
+  ListJiraCommentsArgs,
+  ReadJiraCommentArgs,
+  UpdateJiraCommentArgs,
   ListJiraBoardsArgs,
   ListJiraSprintsArgs,
   GetJiraSprintArgs,
@@ -26,6 +29,8 @@ import {
   UserJiraWorklogResponse,
   JiraIssueCreatePayload,
   JiraCommentPayload,
+  JiraComment,
+  JiraRelatedIssue,
 } from '../types/index.js';
 import { formatApiError, getJiraDeployment } from '../utils/http-client.js';
 import {
@@ -50,6 +55,64 @@ import {
   createUserNotFoundError,
 } from '../utils/error-handler.js';
 import { formatSeconds } from '../utils/time-formatter.js';
+
+const ISSUE_KEY_PATTERN = /^[A-Z][A-Z0-9_]*-[0-9]+(?![\s\S])/;
+const COMMENT_ID_PATTERN = /^[0-9]+(?![\s\S])/;
+const ISSUE_COMMENT_LIMIT = 10;
+const COMMENT_PREVIEW_LIMIT = 200;
+
+function commentPreview(body: JiraComment['body']): string | undefined {
+  if (typeof body === 'string') return body.slice(0, COMMENT_PREVIEW_LIMIT);
+  if (!body || !Array.isArray(body.content)) return undefined;
+  // Limit both output and traversal; never flatten or modify the original ADF.
+  const pending: unknown[] = [body];
+  let preview = '';
+  let visited = 0;
+  while (pending.length && preview.length < COMMENT_PREVIEW_LIMIT && visited < 2048) {
+    const node = pending.pop();
+    visited++;
+    if (!node || typeof node !== 'object') continue;
+    const item = node as {
+      type?: unknown;
+      text?: unknown;
+      attrs?: { text?: unknown; url?: unknown };
+      content?: unknown;
+    };
+    if (
+      (item.type === 'paragraph' || item.type === 'blockCard') &&
+      preview.length > 0 &&
+      !preview.endsWith('\n')
+    ) {
+      preview += '\n';
+    }
+    const text =
+      item.type === 'hardBreak'
+        ? '\n'
+        : item.type === 'mention'
+          ? item.attrs?.text
+          : (item.type === 'inlineCard' || item.type === 'blockCard') && !item.text
+            ? item.attrs?.url
+            : item.text;
+    if (typeof text === 'string') preview += text.slice(0, COMMENT_PREVIEW_LIMIT - preview.length);
+    if (Array.isArray(item.content)) {
+      for (let i = Math.min(item.content.length, 2048) - 1; i >= 0; i--) {
+        pending.push(item.content[i]);
+      }
+    }
+  }
+  return preview;
+}
+
+function relatedIssue(issue: JiraRelatedIssue) {
+  return {
+    id: issue.id,
+    key: issue.key,
+    summary: issue.fields?.summary,
+    status: issue.fields?.status?.name,
+    issueType: issue.fields?.issuetype?.name,
+    priority: issue.fields?.priority?.name,
+  };
+}
 
 export class JiraHandlers {
   constructor(private client: AxiosInstance) {}
@@ -112,6 +175,28 @@ export class JiraHandlers {
     const status = this._statusCode(response);
     const text = `${operation} failed. ${this._apiErrorText(status, response?.data)}`;
     return { content: [{ type: 'text', text }], isError: true };
+  }
+
+  private _validateCommentTarget(
+    issueKey: unknown,
+    commentId: unknown,
+    operation: string,
+    needsCommentId: boolean
+  ): CallToolResult | undefined {
+    const key = validateString(issueKey, 'issueKey', {
+      required: true,
+      maxLength: 255,
+      pattern: ISSUE_KEY_PATTERN,
+    });
+    const id = needsCommentId
+      ? validateString(commentId, 'commentId', {
+          required: true,
+          maxLength: 255,
+          pattern: COMMENT_ID_PATTERN,
+        })
+      : undefined;
+    const errors = [...key.errors, ...(id?.errors ?? [])];
+    return errors.length ? createValidationError(errors, operation, 'jira') : undefined;
   }
 
   private async _jiraSearchJqlPage(params: {
@@ -347,6 +432,41 @@ export class JiraHandlers {
 
       const issue: JiraIssue = response.data;
 
+      const commentPage = issue.fields.comment;
+      const comments = Array.isArray(commentPage?.comments)
+        ? commentPage.comments.slice(0, ISSUE_COMMENT_LIMIT).map((comment) => ({
+            id: comment?.id,
+            author: comment?.author?.displayName,
+            created: comment?.created,
+            updated: comment?.updated,
+            bodyPreview: commentPreview(comment?.body),
+          }))
+        : undefined;
+      const startAt = commentPage?.startAt;
+      const total = commentPage?.total;
+      const linkedIssues = issue.fields.issuelinks?.flatMap((link) => {
+        const links = [];
+        if (link.inwardIssue) {
+          links.push({
+            linkId: link.id,
+            linkType: link.type?.name,
+            direction: 'inward',
+            relationship: link.type?.inward,
+            ...relatedIssue(link.inwardIssue),
+          });
+        }
+        if (link.outwardIssue) {
+          links.push({
+            linkId: link.id,
+            linkType: link.type?.name,
+            direction: 'outward',
+            relationship: link.type?.outward,
+            ...relatedIssue(link.outwardIssue),
+          });
+        }
+        return links;
+      });
+
       const result = {
         id: issue.id,
         key: issue.key,
@@ -370,6 +490,19 @@ export class JiraHandlers {
           name: t.name,
           to: t.to.name,
         })),
+        comments: comments
+          ? {
+              startAt,
+              maxResults: commentPage?.maxResults,
+              total,
+              returnedCount: comments.length,
+              paginationGuidance:
+                'Embedded comments may use a different order. Start list_jira_comments with startAt 0 to retrieve all comments.',
+              comments,
+            }
+          : undefined,
+        linkedIssues,
+        subtasks: issue.fields.subtasks?.map(relatedIssue),
       };
 
       return {
@@ -660,6 +793,205 @@ export class JiraHandlers {
         content: [{ type: 'text', text: formatApiError(error) }],
         isError: true,
       };
+    }
+  }
+
+  async listJiraComments(args: ListJiraCommentsArgs): Promise<CallToolResult> {
+    try {
+      const invalid = this._validateCommentTarget(
+        args.issueKey,
+        undefined,
+        'listJiraComments',
+        false
+      );
+      if (invalid) return invalid;
+      const pagination = validatePagination(args.startAt, args.maxResults);
+      if (!pagination.isValid)
+        return createValidationError(pagination.errors, 'listJiraComments', 'jira');
+      if (args.startAt !== undefined && !Number.isSafeInteger(args.startAt))
+        return createValidationError(
+          ['startAt must be a safe integer'],
+          'listJiraComments',
+          'jira'
+        );
+      const { startAt, maxResults } = pagination.sanitizedValue as {
+        startAt: number;
+        maxResults: number;
+      };
+      const response = await this.client.get(`${this.apiPath}/issue/${args.issueKey}/comment`, {
+        params: { startAt, maxResults },
+      });
+      if (this._statusCode(response) < 200 || this._statusCode(response) >= 300)
+        return this._errorResultFromResolvedResponse('List Jira comments', response);
+      const page = response.data;
+      const hasTotal = page?.total !== undefined && page?.total !== null;
+      if (
+        !Array.isArray(page?.comments) ||
+        !Number.isSafeInteger(page?.startAt) ||
+        page.startAt !== startAt ||
+        !Number.isSafeInteger(page?.maxResults) ||
+        page.maxResults < 0 ||
+        (hasTotal && (!Number.isSafeInteger(page.total) || page.total < 0))
+      ) {
+        return {
+          content: [
+            { type: 'text', text: 'Jira returned an invalid comment pagination response.' },
+          ],
+          isError: true,
+        };
+      }
+      if (hasTotal && page.total > page.startAt && page.comments.length === 0) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: 'Jira returned an inconsistent comment pagination response: the page is empty although the total indicates more comments.',
+            },
+          ],
+          isError: true,
+        };
+      }
+      const nextStartAt = page.startAt + page.comments.length;
+      const isLast = hasTotal ? nextStartAt >= page.total : undefined;
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              {
+                startAt: page.startAt,
+                maxResults: page.maxResults,
+                total: hasTotal ? page.total : undefined,
+                isLast,
+                nextStartAt: isLast !== true && page.comments.length ? nextStartAt : undefined,
+                comments: page.comments,
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      };
+    } catch (error) {
+      return { content: [{ type: 'text', text: formatApiError(error) }], isError: true };
+    }
+  }
+
+  async readJiraComment(args: ReadJiraCommentArgs): Promise<CallToolResult> {
+    try {
+      const invalid = this._validateCommentTarget(
+        args.issueKey,
+        args.commentId,
+        'readJiraComment',
+        true
+      );
+      if (invalid) return invalid;
+      const response = await this.client.get(
+        `${this.apiPath}/issue/${args.issueKey}/comment/${args.commentId}`
+      );
+      if (this._statusCode(response) < 200 || this._statusCode(response) >= 300)
+        return this._errorResultFromResolvedResponse('Read Jira comment', response);
+      return { content: [{ type: 'text', text: JSON.stringify(response.data, null, 2) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: formatApiError(error) }], isError: true };
+    }
+  }
+
+  async updateJiraComment(args: UpdateJiraCommentArgs): Promise<CallToolResult> {
+    try {
+      const invalid = this._validateCommentTarget(
+        args.issueKey,
+        args.commentId,
+        'updateJiraComment',
+        true
+      );
+      if (invalid) return invalid;
+      let body: JiraCommentPayload['body'];
+      if (typeof args.body === 'string') {
+        const validation = validateString(args.body, 'body', { required: true, maxLength: 32767 });
+        if (!validation.isValid)
+          return createValidationError(validation.errors, 'updateJiraComment', 'jira');
+        const content = args.body
+          .split(/\r\n|\n|\r/)
+          .flatMap((line, index) => [
+            ...(index ? [{ type: 'hardBreak' }] : []),
+            ...(line ? [{ type: 'text', text: line }] : []),
+          ]);
+        body = this.isServer
+          ? args.body
+          : {
+              type: 'doc',
+              version: 1,
+              content: [{ type: 'paragraph', content }],
+            };
+      } else {
+        if (
+          this.isServer ||
+          args.body?.type !== 'doc' ||
+          args.body.version !== 1 ||
+          !Array.isArray(args.body.content)
+        ) {
+          return createValidationError(
+            ['body must be text or a Cloud ADF document'],
+            'updateJiraComment',
+            'jira'
+          );
+        }
+        body = args.body;
+      }
+      const commentUrl = `${this.apiPath}/issue/${args.issueKey}/comment/${args.commentId}`;
+      const existing = await this.client.get(commentUrl);
+      if (this._statusCode(existing) < 200 || this._statusCode(existing) >= 300)
+        return this._errorResultFromResolvedResponse('Read Jira comment before update', existing);
+      if (
+        !existing.data ||
+        typeof existing.data !== 'object' ||
+        Array.isArray(existing.data) ||
+        existing.data.id !== args.commentId
+      ) {
+        return {
+          content: [{ type: 'text', text: 'Jira returned an invalid comment before update.' }],
+          isError: true,
+        };
+      }
+      const payload: { body: JiraCommentPayload['body']; visibility?: unknown } = { body };
+      if (Object.prototype.hasOwnProperty.call(existing.data, 'visibility')) {
+        const visibility: unknown = existing.data.visibility;
+        if (!visibility || typeof visibility !== 'object' || Array.isArray(visibility)) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: 'Jira returned an invalid comment visibility; update cancelled.',
+              },
+            ],
+            isError: true,
+          };
+        }
+        const restriction = visibility as { type?: unknown; value?: unknown; identifier?: unknown };
+        const hasNameOrId = [restriction.value, restriction.identifier].some(
+          (item) => typeof item === 'string' && item.trim().length > 0
+        );
+        if (!['role', 'group'].includes(String(restriction.type)) || !hasNameOrId) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: 'Jira returned an invalid comment visibility; update cancelled.',
+              },
+            ],
+            isError: true,
+          };
+        }
+        payload.visibility = visibility;
+      }
+      // The separate read and update cannot prevent concurrent visibility changes.
+      const response = await this.client.put(commentUrl, payload);
+      if (this._statusCode(response) < 200 || this._statusCode(response) >= 300)
+        return this._errorResultFromResolvedResponse('Update Jira comment', response);
+      return { content: [{ type: 'text', text: JSON.stringify(response.data, null, 2) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: formatApiError(error) }], isError: true };
     }
   }
 

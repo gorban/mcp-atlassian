@@ -29,7 +29,7 @@ The Jira Server mode does not add Confluence Server support.
 - **Issues**: Read and search issues, get personal tasks
 - **Projects**: List and explore projects
 - **Boards & Sprints**: List boards, view sprints, track active work
-- **Comments**: Add comments to issues
+- **Comments**: List, read, add, and update issue comments
 - **Issue Creation**: Create new issues with custom fields
 - **User Management**: Get current user details
 - **Personal Dashboard**: View your open issues and sprint tasks
@@ -74,8 +74,9 @@ default `JIRA_DEPLOYMENT=cloud` retains the Cloud email/API-token
 authentication and REST API v3 behavior. Do not commit credentials.
 Server mode requires HTTPS, except for loopback development servers.
 
-The Confluence integration is unchanged and remains Cloud-oriented; Jira
-Server mode does not make Confluence Server tools compatible.
+Confluence tools are available in Cloud mode only. Jira Server mode does not
+initialize, advertise, or register them. To use Confluence Cloud alongside a
+separate Jira Server host, configure a separate MCP server instance.
 
 Server searches use `startAt`, not the Cloud-only `nextPageToken`. User
 lookups use a username or user key rather than a Cloud account ID. User
@@ -174,16 +175,25 @@ For example:
 | `list_user_jira_issues` | List issues by user role with date filtering |
 | `get_user_jira_activity` | Track user activity including comments and transitions |
 | `get_user_jira_worklog` | Get time tracking entries with formatted totals |
-| `read_jira_issue` | Read issue details by key |
+| `read_jira_issue` | Read issue details, comment summaries, linked issues, and subtasks |
 | `search_jira_issues` | Search issues using JQL |
 | `list_jira_projects` | List all accessible projects |
 | `create_jira_issue` | Create new issue |
 | `add_jira_comment` | Add comment to issue |
+| `list_jira_comments` | List an issue's comments with pagination |
+| `read_jira_comment` | Read an individual comment by ID |
+| `update_jira_comment` | Replace a comment's body by ID, forwarding its current visibility |
 | `list_jira_boards` | List accessible Scrum/Kanban boards |
 | `list_jira_sprints` | List sprints for a board |
 | `get_jira_sprint` | Get detailed sprint information |
 | `get_my_tasks_in_current_sprint` | Get your tasks in active sprints |
 | `get_my_open_issues` | Get all your open issues |
+
+Comment updates first read and forward any existing role/group restriction. The
+read and update are not atomic, so a concurrent visibility change may be lost.
+Jira Cloud can reject updates to child comments with inherited restrictions.
+Issue comment previews may not be the first comments in history; use
+`list_jira_comments` starting at offset 0 to retrieve the full history.
 
 ## Usage Examples
 

@@ -45,7 +45,7 @@ function generateRequestId(): string {
 
 class AtlassianMCPServer {
   private server: Server;
-  private confluenceHandlers: ConfluenceHandlers;
+  private confluenceHandlers: ConfluenceHandlers | null;
   private jiraHandlers: JiraHandlers;
   private toolRegistry: ToolRegistry;
 
@@ -64,7 +64,8 @@ class AtlassianMCPServer {
       }
     );
 
-    this.confluenceHandlers = new ConfluenceHandlers(createAtlassianClient());
+    this.confluenceHandlers =
+      getJiraDeployment() === 'cloud' ? new ConfluenceHandlers(createAtlassianClient()) : null;
     this.jiraHandlers = new JiraHandlers(createJiraClient());
     this.toolRegistry = new ToolRegistry();
 
@@ -78,24 +79,24 @@ class AtlassianMCPServer {
     this.setupErrorHandling();
   }
 
-  private registerTools(): void {
+  private registerConfluenceTools(confluenceHandlers: ConfluenceHandlers): void {
     // Register all Confluence tools
     this.toolRegistry.register({
       name: 'get_confluence_current_user',
-      handler: this.confluenceHandlers.getConfluenceCurrentUser.bind(this.confluenceHandlers),
+      handler: confluenceHandlers.getConfluenceCurrentUser.bind(confluenceHandlers),
       description: 'Get current Confluence user',
     });
 
     this.toolRegistry.register({
       name: 'get_confluence_user',
-      handler: this.confluenceHandlers.getConfluenceUser.bind(this.confluenceHandlers),
+      handler: confluenceHandlers.getConfluenceUser.bind(confluenceHandlers),
       validator: this.createGetUserValidator(),
       description: 'Get specific Confluence user',
     });
 
     this.toolRegistry.register({
       name: 'read_confluence_page',
-      handler: this.confluenceHandlers.readConfluencePage.bind(this.confluenceHandlers),
+      handler: confluenceHandlers.readConfluencePage.bind(confluenceHandlers),
       validator: this.createReadPageValidator(),
       description: 'Read Confluence page content',
     });
@@ -135,12 +136,15 @@ class AtlassianMCPServer {
       }
       this.toolRegistry.register({
         name: tool.name,
-        handler: (
-          this.confluenceHandlers as unknown as Record<string, () => Promise<CallToolResult>>
-        )[methodName].bind(this.confluenceHandlers),
+        handler: (confluenceHandlers as unknown as Record<string, () => Promise<CallToolResult>>)[
+          methodName
+        ].bind(confluenceHandlers),
       });
     });
+  }
 
+  private registerTools(): void {
+    if (this.confluenceHandlers) this.registerConfluenceTools(this.confluenceHandlers);
     // Register Jira tools
     this.toolRegistry.register({
       name: 'get_jira_current_user',
@@ -154,6 +158,9 @@ class AtlassianMCPServer {
       list_jira_projects: 'listJiraProjects',
       create_jira_issue: 'createJiraIssue',
       add_jira_comment: 'addJiraComment',
+      list_jira_comments: 'listJiraComments',
+      read_jira_comment: 'readJiraComment',
+      update_jira_comment: 'updateJiraComment',
       list_agile_boards: 'listJiraBoards',
       list_sprints_for_board: 'listJiraSprints',
       get_sprint_details: 'getJiraSprint',
@@ -207,7 +214,7 @@ class AtlassianMCPServer {
     this.server.setRequestHandler(ListToolsRequestSchema, async () => {
       Logger.debug('Listing available tools');
       return {
-        tools: [...confluenceTools, ...jiraTools],
+        tools: [...(this.confluenceHandlers ? confluenceTools : []), ...jiraTools],
       };
     });
 

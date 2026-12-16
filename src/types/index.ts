@@ -228,6 +228,27 @@ export interface AddJiraCommentArgs {
   };
 }
 
+export interface ListJiraCommentsArgs {
+  issueKey: string;
+  startAt?: number;
+  maxResults?: number;
+}
+
+export interface ReadJiraCommentArgs {
+  issueKey: string;
+  commentId: string;
+}
+
+export interface AdfDocument {
+  type: 'doc';
+  version: 1;
+  content: AdfNode[];
+}
+
+export interface UpdateJiraCommentArgs extends ReadJiraCommentArgs {
+  body: string | AdfDocument;
+}
+
 export interface JiraCommentPayload {
   body:
     | string
@@ -473,6 +494,25 @@ export interface ConfluenceAttachment {
   };
 }
 
+export interface JiraComment {
+  id?: string;
+  author?: { accountId?: string; displayName?: string };
+  created?: string;
+  updated?: string;
+  body?: string | { content?: AdfNode[] } | null;
+}
+
+export interface JiraRelatedIssue {
+  id?: string;
+  key?: string;
+  fields?: {
+    summary?: string;
+    status?: { name?: string };
+    issuetype?: { name?: string };
+    priority?: { name?: string };
+  };
+}
+
 export interface JiraIssue {
   id: string;
   key: string;
@@ -494,12 +534,18 @@ export interface JiraIssue {
     sprint?: { name?: string };
     resolution?: { name?: string };
     comment?: {
-      comments?: Array<{
-        author?: { accountId?: string };
-        created?: string;
-        body?: string | { content?: AdfNode[] };
-      }>;
-    };
+      startAt?: number;
+      maxResults?: number;
+      total?: number;
+      comments?: JiraComment[] | null;
+    } | null;
+    issuelinks?: Array<{
+      id?: string;
+      type?: { name?: string; inward?: string; outward?: string };
+      inwardIssue?: JiraRelatedIssue;
+      outwardIssue?: JiraRelatedIssue;
+    }> | null;
+    subtasks?: JiraRelatedIssue[] | null;
     worklog?: {
       worklogs?: Array<{
         author?: { accountId?: string };

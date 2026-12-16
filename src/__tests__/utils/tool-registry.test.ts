@@ -124,6 +124,21 @@ describe('ToolRegistry', () => {
       });
     });
 
+    it.each([
+      'restricted comment text',
+      { type: 'doc', content: [{ type: 'text', text: 'restricted comment text' }] },
+    ])('does not log comment bodies while forwarding them to the handler', async (body) => {
+      const args = { issueKey: 'P-1', commentId: '123', body };
+
+      await registry.execute('test-tool', args, 'req-123');
+
+      expect(mockHandler).toHaveBeenCalledWith(args);
+      expect(Logger.logToolCall).toHaveBeenCalledWith('test-tool', undefined, {
+        requestId: 'req-123',
+        args: { issueKey: 'P-1', commentId: '123', body: '[REDACTED]' },
+      });
+    });
+
     it('should return error for unknown tool', async () => {
       const args = { param: 'value' };
       const requestId = 'req-123';
