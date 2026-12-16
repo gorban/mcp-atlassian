@@ -61,6 +61,21 @@ describe('Logger', () => {
   });
 
   describe('sanitizeContext', () => {
+    it('does not log authenticated Axios request configuration', () => {
+      const error = Object.assign(new Error('request failed with Bearer secret-token'), {
+        isAxiosError: true,
+        config: { headers: { Authorization: 'Bearer secret-token' } },
+        response: { status: 401 },
+      });
+
+      Logger.logError('jira-request', error);
+
+      const logged = JSON.stringify(mockWinstonLogger.error.mock.calls);
+      expect(logged).not.toContain('secret-token');
+      expect(logged).not.toContain('Authorization');
+      expect(logged).toContain('401');
+    });
+
     it('should remove sensitive data from metadata', () => {
       const context: LogContext = {
         userId: 'user123',

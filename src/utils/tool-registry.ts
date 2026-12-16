@@ -100,7 +100,7 @@ export class ToolRegistry {
     if (!args || typeof args !== 'object') return {};
 
     const sanitized = { ...(args as Record<string, unknown>) };
-    const sensitiveKeys = ['password', 'token', 'apiKey', 'secret', 'authorization'];
+    const sensitiveKeys = ['password', 'token', 'apiKey', 'secret', 'authorization', 'body'];
 
     for (const key of sensitiveKeys) {
       if (key in sanitized) {

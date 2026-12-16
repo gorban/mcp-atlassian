@@ -203,7 +203,10 @@ describe('Jira Tools', () => {
 
         Object.entries(properties).forEach(([, property]: [string, any]) => {
           expect(property).toHaveProperty('type');
-          expect(['string', 'number', 'boolean', 'object', 'array']).toContain(property.type);
+          const types = Array.isArray(property.type) ? property.type : [property.type];
+          types.forEach((type: string) =>
+            expect(['string', 'number', 'boolean', 'object', 'array']).toContain(type)
+          );
         });
       });
     });

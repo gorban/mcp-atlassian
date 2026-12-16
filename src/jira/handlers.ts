@@ -1,4 +1,4 @@
-import type { AxiosInstance } from 'axios';
+import { isAxiosError, type AxiosInstance } from 'axios';
 import { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { Logger } from '../utils/logger.js';
 import {
@@ -7,6 +7,9 @@ import {
   ListJiraProjectsArgs,
   CreateJiraIssueArgs,
   AddJiraCommentArgs,
+  ListJiraCommentsArgs,
+  ReadJiraCommentArgs,
+  UpdateJiraCommentArgs,
   ListJiraBoardsArgs,
   ListJiraSprintsArgs,
   GetJiraSprintArgs,
@@ -26,8 +29,10 @@ import {
   UserJiraWorklogResponse,
   JiraIssueCreatePayload,
   JiraCommentPayload,
+  JiraComment,
+  JiraRelatedIssue,
 } from '../types/index.js';
-import { formatApiError } from '../utils/http-client.js';
+import { formatApiError, getJiraDeployment } from '../utils/http-client.js';
 import {
   JqlBuilder,
   validateAccountId,
@@ -51,11 +56,80 @@ import {
 } from '../utils/error-handler.js';
 import { formatSeconds } from '../utils/time-formatter.js';
 
+const ISSUE_KEY_PATTERN = /^[A-Z][A-Z0-9_]*-[0-9]+(?![\s\S])/;
+const COMMENT_ID_PATTERN = /^[0-9]+(?![\s\S])/;
+const ISSUE_COMMENT_LIMIT = 10;
+const COMMENT_PREVIEW_LIMIT = 200;
+
+function commentPreview(body: JiraComment['body']): string | undefined {
+  if (typeof body === 'string') return body.slice(0, COMMENT_PREVIEW_LIMIT);
+  if (!body || !Array.isArray(body.content)) return undefined;
+  // Limit both output and traversal; never flatten or modify the original ADF.
+  const pending: unknown[] = [body];
+  let preview = '';
+  let visited = 0;
+  while (pending.length && preview.length < COMMENT_PREVIEW_LIMIT && visited < 2048) {
+    const node = pending.pop();
+    visited++;
+    if (!node || typeof node !== 'object') continue;
+    const item = node as {
+      type?: unknown;
+      text?: unknown;
+      attrs?: { text?: unknown; url?: unknown };
+      content?: unknown;
+    };
+    if (
+      (item.type === 'paragraph' || item.type === 'blockCard') &&
+      preview.length > 0 &&
+      !preview.endsWith('\n')
+    ) {
+      preview += '\n';
+    }
+    const text =
+      item.type === 'hardBreak'
+        ? '\n'
+        : item.type === 'mention'
+          ? item.attrs?.text
+          : (item.type === 'inlineCard' || item.type === 'blockCard') && !item.text
+            ? item.attrs?.url
+            : item.text;
+    if (typeof text === 'string') preview += text.slice(0, COMMENT_PREVIEW_LIMIT - preview.length);
+    if (Array.isArray(item.content)) {
+      for (let i = Math.min(item.content.length, 2048) - 1; i >= 0; i--) {
+        pending.push(item.content[i]);
+      }
+    }
+  }
+  return preview;
+}
+
+function relatedIssue(issue: JiraRelatedIssue) {
+  return {
+    id: issue.id,
+    key: issue.key,
+    summary: issue.fields?.summary,
+    status: issue.fields?.status?.name,
+    issueType: issue.fields?.issuetype?.name,
+    priority: issue.fields?.priority?.name,
+  };
+}
+
 export class JiraHandlers {
   constructor(private client: AxiosInstance) {}
 
+  private get isServer(): boolean {
+    return getJiraDeployment() === 'server';
+  }
+
+  private get apiPath(): string {
+    return this.isServer ? '/rest/api/2' : '/rest/api/3';
+  }
+
   private async _getCurrentUser(): Promise<JiraUser> {
-    const response = await this.client.get('/rest/api/3/myself');
+    const response = await this.client.get(`${this.apiPath}/myself`);
+    if (this._statusCode(response) >= 400) {
+      throw new Error(this._apiErrorText(this._statusCode(response), response.data));
+    }
     return response.data;
   }
 
@@ -103,6 +177,28 @@ export class JiraHandlers {
     return { content: [{ type: 'text', text }], isError: true };
   }
 
+  private _validateCommentTarget(
+    issueKey: unknown,
+    commentId: unknown,
+    operation: string,
+    needsCommentId: boolean
+  ): CallToolResult | undefined {
+    const key = validateString(issueKey, 'issueKey', {
+      required: true,
+      maxLength: 255,
+      pattern: ISSUE_KEY_PATTERN,
+    });
+    const id = needsCommentId
+      ? validateString(commentId, 'commentId', {
+          required: true,
+          maxLength: 255,
+          pattern: COMMENT_ID_PATTERN,
+        })
+      : undefined;
+    const errors = [...key.errors, ...(id?.errors ?? [])];
+    return errors.length ? createValidationError(errors, operation, 'jira') : undefined;
+  }
+
   private async _jiraSearchJqlPage(params: {
     jql: string;
     maxResults: number;
@@ -118,7 +214,18 @@ export class JiraHandlers {
       }
     | { ok: false; result: CallToolResult }
   > {
-    const response = await this.client.get('/rest/api/3/search/jql', { params });
+    let response;
+    try {
+      response = await this.client.get('/rest/api/3/search/jql', { params });
+    } catch (error) {
+      if (isAxiosError(error) && error.response?.status === 400) {
+        return {
+          ok: false,
+          result: this._errorResultFromResolvedResponse('Jira search', error.response),
+        };
+      }
+      throw error;
+    }
     const status = this._statusCode(response);
     if (status >= 400) {
       return { ok: false, result: this._errorResultFromResolvedResponse('Jira search', response) };
@@ -145,9 +252,69 @@ export class JiraHandlers {
         issues: JiraIssue[];
         nextPageToken?: string;
         isLast: boolean;
+        total?: number;
       }
     | { ok: false; result: CallToolResult }
   > {
+    if (this.isServer) {
+      if (params.nextPageToken !== undefined) {
+        return {
+          ok: false,
+          result: {
+            content: [
+              { type: 'text', text: 'nextPageToken is not supported on Jira Server; use startAt.' },
+            ],
+            isError: true,
+          },
+        };
+      }
+      const validation = validatePagination(params.startAt, params.maxResults);
+      if (!validation.isValid) {
+        return {
+          ok: false,
+          result: createValidationError(validation.errors, 'Jira search', 'jira'),
+        };
+      }
+      const response = await this.client.get('/rest/api/2/search', {
+        params: {
+          jql: params.jql,
+          maxResults: params.maxResults,
+          startAt: params.startAt,
+          fields: params.fields,
+          expand: params.expand,
+        },
+      });
+      if (this._statusCode(response) >= 400) {
+        return {
+          ok: false,
+          result: this._errorResultFromResolvedResponse('Jira search', response),
+        };
+      }
+      const data = response.data;
+      if (
+        !Array.isArray(data?.issues) ||
+        !Number.isInteger(data?.total) ||
+        data.total < 0 ||
+        data?.startAt !== params.startAt
+      ) {
+        return {
+          ok: false,
+          result: {
+            content: [
+              { type: 'text', text: 'Jira Server search returned an invalid pagination response.' },
+            ],
+            isError: true,
+          },
+        };
+      }
+      return {
+        ok: true,
+        issues: data.issues,
+        total: data.total,
+        isLast: data.startAt + data.issues.length >= data.total,
+      };
+    }
+
     // Prefer cursor pagination if caller provides a token.
     if (params.nextPageToken) {
       return await this._jiraSearchJqlPage({
@@ -217,13 +384,28 @@ export class JiraHandlers {
   private async _jiraApproximateCount(
     jql: string
   ): Promise<{ ok: true; count: number } | { ok: false; errorText: string }> {
-    const response = await this.client.post('/rest/api/3/search/approximate-count', { jql });
-    const status = this._statusCode(response);
-    if (status >= 400) {
-      return { ok: false, errorText: this._apiErrorText(status, response?.data) };
+    try {
+      const response = await this.client.post('/rest/api/3/search/approximate-count', { jql });
+      const status = this._statusCode(response);
+      if (status >= 400) {
+        return { ok: false, errorText: this._apiErrorText(status, response?.data) };
+      }
+      const count = typeof response?.data?.count === 'number' ? response.data.count : 0;
+      return { ok: true, count };
+    } catch (error) {
+      return { ok: false, errorText: formatApiError(error) };
     }
-    const count = typeof response?.data?.count === 'number' ? response.data.count : 0;
-    return { ok: true, count };
+  }
+
+  private async _jiraSearchCount(
+    jql: string,
+    search: { total?: number }
+  ): Promise<{ ok: true; count: number } | { ok: false; errorText: string }> {
+    if (this.isServer)
+      return search.total === undefined
+        ? { ok: false, errorText: 'Jira Server search did not return a total.' }
+        : { ok: true, count: search.total };
+    return this._jiraApproximateCount(jql);
   }
 
   async readJiraIssue(args: ReadJiraIssueArgs): Promise<CallToolResult> {
@@ -240,13 +422,50 @@ export class JiraHandlers {
       }
 
       const response = await this.client.get(
-        `/rest/api/3/issue/${issueKeyValidation.sanitizedValue}`,
+        `${this.apiPath}/issue/${issueKeyValidation.sanitizedValue}`,
         {
           params: { expand },
         }
       );
+      if (this._statusCode(response) >= 400)
+        return this._errorResultFromResolvedResponse('Read Jira issue', response);
 
       const issue: JiraIssue = response.data;
+
+      const commentPage = issue.fields.comment;
+      const comments = Array.isArray(commentPage?.comments)
+        ? commentPage.comments.slice(0, ISSUE_COMMENT_LIMIT).map((comment) => ({
+            id: comment?.id,
+            author: comment?.author?.displayName,
+            created: comment?.created,
+            updated: comment?.updated,
+            bodyPreview: commentPreview(comment?.body),
+          }))
+        : undefined;
+      const startAt = commentPage?.startAt;
+      const total = commentPage?.total;
+      const linkedIssues = issue.fields.issuelinks?.flatMap((link) => {
+        const links = [];
+        if (link.inwardIssue) {
+          links.push({
+            linkId: link.id,
+            linkType: link.type?.name,
+            direction: 'inward',
+            relationship: link.type?.inward,
+            ...relatedIssue(link.inwardIssue),
+          });
+        }
+        if (link.outwardIssue) {
+          links.push({
+            linkId: link.id,
+            linkType: link.type?.name,
+            direction: 'outward',
+            relationship: link.type?.outward,
+            ...relatedIssue(link.outwardIssue),
+          });
+        }
+        return links;
+      });
 
       const result = {
         id: issue.id,
@@ -271,6 +490,19 @@ export class JiraHandlers {
           name: t.name,
           to: t.to.name,
         })),
+        comments: comments
+          ? {
+              startAt,
+              maxResults: commentPage?.maxResults,
+              total,
+              returnedCount: comments.length,
+              paginationGuidance:
+                'Embedded comments may use a different order. Start list_jira_comments with startAt 0 to retrieve all comments.',
+              comments,
+            }
+          : undefined,
+        linkedIssues,
+        subtasks: issue.fields.subtasks?.map(relatedIssue),
       };
 
       return {
@@ -307,7 +539,7 @@ export class JiraHandlers {
       });
       if (!search.ok) return search.result;
 
-      const count = await this._jiraApproximateCount(jqlValidation.sanitizedValue);
+      const count = await this._jiraSearchCount(jqlValidation.sanitizedValue, search);
 
       const issues = (search.issues || []).map((issue: JiraIssue) => ({
         id: issue.id,
@@ -348,9 +580,11 @@ export class JiraHandlers {
     try {
       const { expand = 'description,lead,issueTypes' } = args;
 
-      const response = await this.client.get('/rest/api/3/project', {
+      const response = await this.client.get(`${this.apiPath}/project`, {
         params: { expand },
       });
+      if (this._statusCode(response) >= 400)
+        return this._errorResultFromResolvedResponse('List Jira projects', response);
 
       const projects = (response.data ?? []).map((project: JiraProject) => ({
         id: project.id,
@@ -428,21 +662,23 @@ export class JiraHandlers {
         });
         if (!descriptionValidation.isValid)
           return createValidationError(descriptionValidation.errors, 'createJiraIssue', 'jira');
-        issueData.fields.description = {
-          type: 'doc',
-          version: 1,
-          content: [
-            {
-              type: 'paragraph',
+        issueData.fields.description = this.isServer
+          ? descriptionValidation.sanitizedValue
+          : {
+              type: 'doc',
+              version: 1,
               content: [
                 {
-                  type: 'text',
-                  text: descriptionValidation.sanitizedValue,
+                  type: 'paragraph',
+                  content: [
+                    {
+                      type: 'text',
+                      text: descriptionValidation.sanitizedValue,
+                    },
+                  ],
                 },
               ],
-            },
-          ],
-        };
+            };
       }
 
       if (priority) {
@@ -456,7 +692,9 @@ export class JiraHandlers {
         const assigneeValidation = validateString(assignee, 'assignee');
         if (!assigneeValidation.isValid)
           return createValidationError(assigneeValidation.errors, 'createJiraIssue', 'jira');
-        issueData.fields.assignee = { accountId: assigneeValidation.sanitizedValue };
+        issueData.fields.assignee = this.isServer
+          ? { name: assigneeValidation.sanitizedValue }
+          : { accountId: assigneeValidation.sanitizedValue };
       }
 
       if (labels && labels.length > 0) {
@@ -471,7 +709,9 @@ export class JiraHandlers {
         Object.assign(issueData.fields, customFields);
       }
 
-      const response = await this.client.post('/rest/api/3/issue', issueData);
+      const response = await this.client.post(`${this.apiPath}/issue`, issueData);
+      if (this._statusCode(response) >= 400)
+        return this._errorResultFromResolvedResponse('Create Jira issue', response);
 
       const result = {
         id: response.data.id,
@@ -507,28 +747,35 @@ export class JiraHandlers {
         return createValidationError(bodyValidation.errors, 'addJiraComment', 'jira');
 
       const commentData: JiraCommentPayload = {
-        body: {
-          type: 'doc',
-          version: 1,
-          content: [
-            {
-              type: 'paragraph',
+        body: this.isServer
+          ? bodyValidation.sanitizedValue
+          : {
+              type: 'doc',
+              version: 1,
               content: [
                 {
-                  type: 'text',
-                  text: bodyValidation.sanitizedValue,
+                  type: 'paragraph',
+                  content: [
+                    {
+                      type: 'text',
+                      text: bodyValidation.sanitizedValue,
+                    },
+                  ],
                 },
               ],
             },
-          ],
-        },
       };
 
       if (visibility) {
         commentData.visibility = visibility;
       }
 
-      const response = await this.client.post(`/rest/api/3/issue/${issueKey}/comment`, commentData);
+      const response = await this.client.post(
+        `${this.apiPath}/issue/${issueKey}/comment`,
+        commentData
+      );
+      if (this._statusCode(response) >= 400)
+        return this._errorResultFromResolvedResponse('Add Jira comment', response);
 
       const result = {
         id: response.data.id,
@@ -549,11 +796,213 @@ export class JiraHandlers {
     }
   }
 
+  async listJiraComments(args: ListJiraCommentsArgs): Promise<CallToolResult> {
+    try {
+      const invalid = this._validateCommentTarget(
+        args.issueKey,
+        undefined,
+        'listJiraComments',
+        false
+      );
+      if (invalid) return invalid;
+      const pagination = validatePagination(args.startAt, args.maxResults);
+      if (!pagination.isValid)
+        return createValidationError(pagination.errors, 'listJiraComments', 'jira');
+      if (args.startAt !== undefined && !Number.isSafeInteger(args.startAt))
+        return createValidationError(
+          ['startAt must be a safe integer'],
+          'listJiraComments',
+          'jira'
+        );
+      const { startAt, maxResults } = pagination.sanitizedValue as {
+        startAt: number;
+        maxResults: number;
+      };
+      const response = await this.client.get(`${this.apiPath}/issue/${args.issueKey}/comment`, {
+        params: { startAt, maxResults },
+      });
+      if (this._statusCode(response) < 200 || this._statusCode(response) >= 300)
+        return this._errorResultFromResolvedResponse('List Jira comments', response);
+      const page = response.data;
+      const hasTotal = page?.total !== undefined && page?.total !== null;
+      if (
+        !Array.isArray(page?.comments) ||
+        !Number.isSafeInteger(page?.startAt) ||
+        page.startAt !== startAt ||
+        !Number.isSafeInteger(page?.maxResults) ||
+        page.maxResults < 0 ||
+        (hasTotal && (!Number.isSafeInteger(page.total) || page.total < 0))
+      ) {
+        return {
+          content: [
+            { type: 'text', text: 'Jira returned an invalid comment pagination response.' },
+          ],
+          isError: true,
+        };
+      }
+      if (hasTotal && page.total > page.startAt && page.comments.length === 0) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: 'Jira returned an inconsistent comment pagination response: the page is empty although the total indicates more comments.',
+            },
+          ],
+          isError: true,
+        };
+      }
+      const nextStartAt = page.startAt + page.comments.length;
+      const isLast = hasTotal ? nextStartAt >= page.total : undefined;
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              {
+                startAt: page.startAt,
+                maxResults: page.maxResults,
+                total: hasTotal ? page.total : undefined,
+                isLast,
+                nextStartAt: isLast !== true && page.comments.length ? nextStartAt : undefined,
+                comments: page.comments,
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      };
+    } catch (error) {
+      return { content: [{ type: 'text', text: formatApiError(error) }], isError: true };
+    }
+  }
+
+  async readJiraComment(args: ReadJiraCommentArgs): Promise<CallToolResult> {
+    try {
+      const invalid = this._validateCommentTarget(
+        args.issueKey,
+        args.commentId,
+        'readJiraComment',
+        true
+      );
+      if (invalid) return invalid;
+      const response = await this.client.get(
+        `${this.apiPath}/issue/${args.issueKey}/comment/${args.commentId}`
+      );
+      if (this._statusCode(response) < 200 || this._statusCode(response) >= 300)
+        return this._errorResultFromResolvedResponse('Read Jira comment', response);
+      return { content: [{ type: 'text', text: JSON.stringify(response.data, null, 2) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: formatApiError(error) }], isError: true };
+    }
+  }
+
+  async updateJiraComment(args: UpdateJiraCommentArgs): Promise<CallToolResult> {
+    try {
+      const invalid = this._validateCommentTarget(
+        args.issueKey,
+        args.commentId,
+        'updateJiraComment',
+        true
+      );
+      if (invalid) return invalid;
+      let body: JiraCommentPayload['body'];
+      if (typeof args.body === 'string') {
+        const validation = validateString(args.body, 'body', { required: true, maxLength: 32767 });
+        if (!validation.isValid)
+          return createValidationError(validation.errors, 'updateJiraComment', 'jira');
+        const content = args.body
+          .split(/\r\n|\n|\r/)
+          .flatMap((line, index) => [
+            ...(index ? [{ type: 'hardBreak' }] : []),
+            ...(line ? [{ type: 'text', text: line }] : []),
+          ]);
+        body = this.isServer
+          ? args.body
+          : {
+              type: 'doc',
+              version: 1,
+              content: [{ type: 'paragraph', content }],
+            };
+      } else {
+        if (
+          this.isServer ||
+          args.body?.type !== 'doc' ||
+          args.body.version !== 1 ||
+          !Array.isArray(args.body.content)
+        ) {
+          return createValidationError(
+            ['body must be text or a Cloud ADF document'],
+            'updateJiraComment',
+            'jira'
+          );
+        }
+        body = args.body;
+      }
+      const commentUrl = `${this.apiPath}/issue/${args.issueKey}/comment/${args.commentId}`;
+      const existing = await this.client.get(commentUrl);
+      if (this._statusCode(existing) < 200 || this._statusCode(existing) >= 300)
+        return this._errorResultFromResolvedResponse('Read Jira comment before update', existing);
+      if (
+        !existing.data ||
+        typeof existing.data !== 'object' ||
+        Array.isArray(existing.data) ||
+        existing.data.id !== args.commentId
+      ) {
+        return {
+          content: [{ type: 'text', text: 'Jira returned an invalid comment before update.' }],
+          isError: true,
+        };
+      }
+      const payload: { body: JiraCommentPayload['body']; visibility?: unknown } = { body };
+      if (Object.prototype.hasOwnProperty.call(existing.data, 'visibility')) {
+        const visibility: unknown = existing.data.visibility;
+        if (!visibility || typeof visibility !== 'object' || Array.isArray(visibility)) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: 'Jira returned an invalid comment visibility; update cancelled.',
+              },
+            ],
+            isError: true,
+          };
+        }
+        const restriction = visibility as { type?: unknown; value?: unknown; identifier?: unknown };
+        const hasNameOrId = [restriction.value, restriction.identifier].some(
+          (item) => typeof item === 'string' && item.trim().length > 0
+        );
+        if (!['role', 'group'].includes(String(restriction.type)) || !hasNameOrId) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: 'Jira returned an invalid comment visibility; update cancelled.',
+              },
+            ],
+            isError: true,
+          };
+        }
+        payload.visibility = visibility;
+      }
+      // The separate read and update cannot prevent concurrent visibility changes.
+      const response = await this.client.put(commentUrl, payload);
+      if (this._statusCode(response) < 200 || this._statusCode(response) >= 300)
+        return this._errorResultFromResolvedResponse('Update Jira comment', response);
+      return { content: [{ type: 'text', text: JSON.stringify(response.data, null, 2) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: formatApiError(error) }], isError: true };
+    }
+  }
+
   async getJiraCurrentUser(): Promise<CallToolResult> {
     try {
-      const response = await this.client.get('/rest/api/3/myself');
-
-      const user: JiraUser = response.data;
+      const user = await this._getCurrentUser();
+      if (this.isServer) {
+        return {
+          content: [{ type: 'text', text: JSON.stringify(this._serverUserProfile(user), null, 2) }],
+        };
+      }
       const result = {
         accountId: user.accountId,
         displayName: user.displayName,
@@ -601,6 +1050,8 @@ export class JiraHandlers {
       }
 
       const response = await this.client.get('/rest/agile/1.0/board', { params });
+      if (this._statusCode(response) >= 400)
+        return this._errorResultFromResolvedResponse('List Jira boards', response);
 
       const boards = (response.data.values ?? []).map((board: JiraBoard) => ({
         id: board.id,
@@ -612,9 +1063,10 @@ export class JiraHandlers {
       }));
 
       const resultData = {
-        totalBoards: response.data.total ?? boards.length,
+        totalBoards: this.isServer ? response.data.total : (response.data.total ?? boards.length),
         startAt: response.data.startAt,
         maxResults: response.data.maxResults,
+        ...(this.isServer ? { isLast: response.data.isLast, pageCount: boards.length } : {}),
         boards,
       };
 
@@ -660,6 +1112,8 @@ export class JiraHandlers {
         `/rest/agile/1.0/board/${boardIdValidation.sanitizedValue}/sprint`,
         { params }
       );
+      if (this._statusCode(response) >= 400)
+        return this._errorResultFromResolvedResponse('List Jira sprints', response);
 
       const sprints = (response.data.values ?? []).map((sprint: JiraSprint) => ({
         id: sprint.id,
@@ -673,9 +1127,10 @@ export class JiraHandlers {
       }));
 
       const resultData = {
-        totalSprints: response.data.total ?? sprints.length,
+        totalSprints: this.isServer ? response.data.total : (response.data.total ?? sprints.length),
         startAt: response.data.startAt,
         maxResults: response.data.maxResults,
+        ...(this.isServer ? { isLast: response.data.isLast, pageCount: sprints.length } : {}),
         boardId,
         sprints,
       };
@@ -705,6 +1160,8 @@ export class JiraHandlers {
       const response = await this.client.get(
         `/rest/agile/1.0/sprint/${sprintIdValidation.sanitizedValue}`
       );
+      if (this._statusCode(response) >= 400)
+        return this._errorResultFromResolvedResponse('Get Jira sprint', response);
 
       const sprint: JiraSprint = response.data;
       const result: Record<string, unknown> = {
@@ -725,8 +1182,28 @@ export class JiraHandlers {
         const issuesResponse = await this.client.get(`/rest/agile/1.0/sprint/${sprintId}/issue`, {
           params: { maxResults: 100 },
         });
+        if (this.isServer && this._statusCode(issuesResponse) >= 400)
+          return this._errorResultFromResolvedResponse('Get Jira sprint issues', issuesResponse);
+        if (
+          this.isServer &&
+          (typeof issuesResponse.data?.total !== 'number' ||
+            !Array.isArray(issuesResponse.data?.issues))
+        ) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: 'Jira Server sprint issues returned an invalid pagination response.',
+              },
+            ],
+            isError: true,
+          };
+        }
 
         result.issueCount = issuesResponse.data.total ?? 0;
+        if (this.isServer) {
+          result.issuesTruncated = issuesResponse.data.issues.length < issuesResponse.data.total;
+        }
         result.issues = (issuesResponse.data.issues ?? []).map(
           (issue: {
             key: string;
@@ -743,6 +1220,9 @@ export class JiraHandlers {
           })
         );
       } catch (issuesError) {
+        if (this.isServer) {
+          return { content: [{ type: 'text', text: formatApiError(issuesError) }], isError: true };
+        }
         // If we can't get issues, continue without them
         Logger.error('Failed to get sprint issues', { error: issuesError as Error });
       }
@@ -760,10 +1240,23 @@ export class JiraHandlers {
 
   async getMyTasksInCurrentSprint(args: GetMyTasksInCurrentSprintArgs): Promise<CallToolResult> {
     try {
+      if (this.isServer && args.boardId !== undefined) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: 'Filtering current sprint issues by board is not supported on Jira Server; use projectKey or JQL instead.',
+            },
+          ],
+          isError: true,
+        };
+      }
       // First get the current user
       const currentUser = await this._getCurrentUser();
 
-      let jql = `assignee = "${currentUser.accountId}" AND sprint in openSprints()`;
+      let jql = this.isServer
+        ? 'assignee = currentUser() AND sprint in openSprints()'
+        : `assignee = "${currentUser.accountId}" AND sprint in openSprints()`;
 
       if (args.projectKey) {
         const projectKeyValidation = validateString(args.projectKey, 'projectKey', {
@@ -814,14 +1307,15 @@ export class JiraHandlers {
       // Search for issues
       const search = await this._jiraSearchJqlWithStartAtShim({
         jql,
-        maxResults: 100,
-        startAt: 0,
-        fields:
-          'summary,status,priority,issuetype,created,updated,description,components,labels,sprint',
+        maxResults: args.maxResults ?? 100,
+        startAt: args.startAt ?? 0,
+        fields: this.isServer
+          ? 'summary,status,priority,issuetype,created,updated,description,components,labels'
+          : 'summary,status,priority,issuetype,created,updated,description,components,labels,sprint',
       });
       if (!search.ok) return search.result;
 
-      const count = await this._jiraApproximateCount(jql);
+      const count = await this._jiraSearchCount(jql, search);
 
       const issues = (search.issues || []).map((issue: JiraIssue) => ({
         key: issue.key,
@@ -839,6 +1333,9 @@ export class JiraHandlers {
         currentUser: currentUser.displayName,
         activeSprint: sprintInfo,
         totalIssues: count.ok ? count.count : issues.length,
+        ...(this.isServer
+          ? { startAt: args.startAt ?? 0, maxResults: args.maxResults ?? 100 }
+          : {}),
         nextPageToken: search.nextPageToken,
         isLast: search.isLast,
         issues,
@@ -857,12 +1354,14 @@ export class JiraHandlers {
 
   async getMyOpenIssues(args: GetMyOpenIssuesArgs): Promise<CallToolResult> {
     try {
-      const { projectKeys, maxResults = 50 } = args;
+      const { projectKeys, maxResults = 50, startAt = 0 } = args;
 
       // First get the current user
       const currentUser = await this._getCurrentUser();
 
-      let jql = `assignee = "${currentUser.accountId}" AND resolution = Unresolved`;
+      let jql = this.isServer
+        ? 'assignee = currentUser() AND resolution = Unresolved'
+        : `assignee = "${currentUser.accountId}" AND resolution = Unresolved`;
 
       if (projectKeys && projectKeys.length > 0) {
         const projectKeysValidation = validateStringArray(projectKeys, 'projectKeys', {
@@ -881,13 +1380,13 @@ export class JiraHandlers {
       const search = await this._jiraSearchJqlWithStartAtShim({
         jql,
         maxResults: Math.min(maxResults, 100),
-        startAt: 0,
+        startAt,
         fields:
           'summary,status,priority,issuetype,created,updated,project,components,labels,duedate',
       });
       if (!search.ok) return search.result;
 
-      const count = await this._jiraApproximateCount(jql);
+      const count = await this._jiraSearchCount(jql, search);
 
       const issues = (search.issues || []).map((issue: JiraIssue) => ({
         key: issue.key,
@@ -917,6 +1416,7 @@ export class JiraHandlers {
       const resultData = {
         currentUser: currentUser.displayName,
         totalOpenIssues: count.ok ? count.count : issues.length,
+        ...(this.isServer ? { startAt, maxResults: Math.min(maxResults, 100) } : {}),
         nextPageToken: search.nextPageToken,
         isLast: search.isLast,
         issuesByStatus,
@@ -934,9 +1434,79 @@ export class JiraHandlers {
     }
   }
 
+  private _serverUserProfile(user: JiraUser): Record<string, unknown> {
+    return {
+      username: user.name,
+      key: user.key,
+      displayName: user.displayName,
+      emailAddress: user.emailAddress,
+      active: user.active,
+      timeZone: user.timeZone,
+      avatarUrls: user.avatarUrls,
+      profileUrl: user.name
+        ? `${this.client.defaults.baseURL}/secure/ViewProfile.jspa?name=${encodeURIComponent(user.name)}`
+        : undefined,
+    };
+  }
+
   async getJiraUser(args: GetJiraUserArgs): Promise<CallToolResult> {
     try {
-      const { username, accountId, email } = args;
+      const { username, userKey, accountId, email } = args;
+      if (this.isServer) {
+        if (accountId || email || !!username === !!userKey) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: 'Jira Server user lookup requires exactly one username or userKey; accountId and email are not supported.',
+              },
+            ],
+            isError: true,
+          };
+        }
+        const identifier = username ?? userKey;
+        const validation = validateString(identifier, username ? 'username' : 'userKey', {
+          required: true,
+          maxLength: 255,
+        });
+        if (!validation.isValid)
+          return createValidationError(validation.errors, 'getJiraUser', 'jira');
+        const response = await this.client.get('/rest/api/2/user', {
+          params: username
+            ? { username: validation.sanitizedValue }
+            : { key: validation.sanitizedValue },
+        });
+        if (this._statusCode(response) >= 400)
+          return this._errorResultFromResolvedResponse('Get Jira user', response);
+        const user: JiraUser = response.data;
+        if (!user || (!user.name && !user.key)) {
+          return {
+            content: [
+              { type: 'text', text: 'Jira Server returned a user without a username or key.' },
+            ],
+            isError: true,
+          };
+        }
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({ ...this._serverUserProfile(user), source: 'api' }, null, 2),
+            },
+          ],
+        };
+      }
+      if (userKey) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: 'userKey is supported only on Jira Server; use accountId on Cloud.',
+            },
+          ],
+          isError: true,
+        };
+      }
       const cache = getUserCache();
 
       // Try cache first
@@ -974,9 +1544,12 @@ export class JiraHandlers {
           const response = await this.client.get(`/rest/api/3/user`, {
             params: { accountId: validatedAccountId },
           });
-          user = response.data;
-        } catch {
-          // User not found by accountId
+          const status = this._statusCode(response);
+          if (status >= 400 && status !== 404)
+            return this._errorResultFromResolvedResponse('Get Jira user', response);
+          if (status !== 404) user = response.data;
+        } catch (error) {
+          if (!isAxiosError(error) || error.response?.status !== 404) throw error;
         }
       }
 
@@ -986,8 +1559,11 @@ export class JiraHandlers {
           const response = await this.client.get('/rest/api/3/user/search', {
             params: { query: escapeJqlString(username), maxResults: 10 },
           });
+          const status = this._statusCode(response);
+          if (status >= 400 && status !== 404)
+            return this._errorResultFromResolvedResponse('Search Jira users', response);
 
-          if (response.data && response.data.length > 0) {
+          if (status !== 404 && response.data && response.data.length > 0) {
             // Strict matching: find exact match by displayName or accountId
             user =
               response.data.find(
@@ -1001,8 +1577,8 @@ export class JiraHandlers {
               );
             }
           }
-        } catch {
-          // User not found by username
+        } catch (error) {
+          if (!isAxiosError(error) || error.response?.status !== 404) throw error;
         }
       }
 
@@ -1070,8 +1646,38 @@ export class JiraHandlers {
   private async resolveUserAccountId(
     accountId: string | undefined,
     username: string | undefined,
-    errorMessage: string
+    errorMessage: string,
+    userKey?: string
   ): Promise<{ accountId: string } | { error: CallToolResult }> {
+    if (this.isServer) {
+      const userResult = await this.getJiraUser({ accountId, username, userKey });
+      if (userResult.isError) return { error: userResult };
+      const { text } = userResult.content[0] as { text: string };
+      const user = JSON.parse(text) as { username?: string; key?: string };
+      const identifier = user.username ?? user.key;
+      if (!identifier) {
+        return {
+          error: {
+            content: [{ type: 'text', text: 'Jira Server user has no username or key.' }],
+            isError: true,
+          },
+        };
+      }
+      return { accountId: identifier };
+    }
+    if (userKey) {
+      return {
+        error: {
+          content: [
+            {
+              type: 'text',
+              text: 'userKey is supported only on Jira Server; use accountId on Cloud.',
+            },
+          ],
+          isError: true,
+        },
+      };
+    }
     let resolved = accountId;
     if (!resolved && username) {
       const userResult = await this.getJiraUser({ username });
@@ -1097,6 +1703,7 @@ export class JiraHandlers {
     try {
       const {
         username,
+        userKey,
         accountId,
         searchType,
         projectKeys,
@@ -1111,13 +1718,14 @@ export class JiraHandlers {
       const resolvedUser = await this.resolveUserAccountId(
         accountId,
         username,
-        'User account ID or username is required'
+        'User account ID or username is required',
+        userKey
       );
       if ('error' in resolvedUser) return resolvedUser.error;
       const userAccountId = resolvedUser.accountId;
 
       // Validate and sanitize inputs
-      const validatedAccountId = validateAccountId(userAccountId);
+      const validatedAccountId = this.isServer ? userAccountId : validateAccountId(userAccountId);
       const jqlBuilder = new JqlBuilder();
 
       // Build JQL query based on search type using secure builder
@@ -1166,7 +1774,7 @@ export class JiraHandlers {
       });
       if (!search.ok) return search.result;
 
-      const count = await this._jiraApproximateCount(jql);
+      const count = await this._jiraSearchCount(jql, search);
 
       const issues = (search.issues || []).map((issue: JiraIssue) => ({
         key: issue.key,
@@ -1208,6 +1816,7 @@ export class JiraHandlers {
     try {
       const {
         username,
+        userKey,
         accountId,
         role,
         projectKeys,
@@ -1219,7 +1828,9 @@ export class JiraHandlers {
       } = args;
 
       // Validate inputs
-      const userValidation = validateUserIdentification({ username, accountId });
+      const userValidation = this.isServer
+        ? { isValid: true, errors: [], sanitizedValue: { username, accountId } }
+        : validateUserIdentification({ username, accountId });
       if (!userValidation.isValid) {
         return {
           content: [
@@ -1286,14 +1897,15 @@ export class JiraHandlers {
       const resolvedUser = await this.resolveUserAccountId(
         userValidation.sanitizedValue?.accountId,
         userValidation.sanitizedValue?.username,
-        'Could not resolve user account ID'
+        'Could not resolve user account ID',
+        userKey
       );
       if ('error' in resolvedUser) return resolvedUser.error;
       const userAccountId = resolvedUser.accountId;
 
       // Build secure JQL query using JQL Builder
       const jqlBuilder = new JqlBuilder();
-      const validatedAccountId = validateAccountId(userAccountId);
+      const validatedAccountId = this.isServer ? userAccountId : validateAccountId(userAccountId);
 
       jqlBuilder.equals(roleValidation.sanitizedValue, validatedAccountId);
 
@@ -1321,7 +1933,7 @@ export class JiraHandlers {
       });
       if (!search.ok) return search.result;
 
-      const count = await this._jiraApproximateCount(jql);
+      const count = await this._jiraSearchCount(jql, search);
 
       const issues = (search.issues || []).map((issue: JiraIssue) => ({
         key: issue.key,
@@ -1365,6 +1977,28 @@ export class JiraHandlers {
   }
 
   async getUserJiraActivity(args: GetUserJiraActivityArgs): Promise<CallToolResult> {
+    if (this.isServer) {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: 'User activity history is not implemented for Jira Server: complete activity cannot be determined from the issue search response.',
+          },
+        ],
+        isError: true,
+      };
+    }
+    if (args.userKey) {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: 'userKey is supported only on Jira Server; use accountId on Cloud.',
+          },
+        ],
+        isError: true,
+      };
+    }
     try {
       const {
         username,
@@ -1519,6 +2153,28 @@ export class JiraHandlers {
   }
 
   async getUserJiraWorklog(args: GetUserJiraWorklogArgs): Promise<CallToolResult> {
+    if (this.isServer) {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: 'User time tracking is not implemented for Jira Server: complete worklogs cannot be determined from the issue search response.',
+          },
+        ],
+        isError: true,
+      };
+    }
+    if (args.userKey) {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: 'userKey is supported only on Jira Server; use accountId on Cloud.',
+          },
+        ],
+        isError: true,
+      };
+    }
     try {
       const {
         username,

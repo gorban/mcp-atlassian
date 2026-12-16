@@ -1,14 +1,17 @@
 # MCP Atlassian Server
 
-> **This is a maintained fork of [Vijay-Duke/mcp-atlassian](https://github.com/Vijay-Duke/mcp-atlassian)**
+> **This is a fork of [Vijay-Duke/mcp-atlassian](https://github.com/Vijay-Duke/mcp-atlassian)**
 >
 > **Why this fork exists:** In January 2026, Atlassian removed the `/rest/api/3/search` endpoint entirely, breaking all Jira search functionality in the original package. This fork migrates to the new `/rest/api/3/search/jql` endpoint and implements the new cursor-based pagination. A [PR has been submitted](https://github.com/Vijay-Duke/mcp-atlassian/pull/73) to upstream, but as of now there are 14+ unmerged PRs in that repo.
 >
-> **Install this fork:** `npm install @efithor/mcp-atlassian --registry=https://npm.pkg.github.com`
+> **Jira Server support:** use this fork from Git or a local checkout as described below. The upstream `@efithor` package does not include these changes.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 A Model Context Protocol (MCP) server for integrating with Atlassian products (Confluence and Jira). This server provides tools for AI assistants to interact with Atlassian Cloud APIs, enabling document management, search, and export capabilities.
+
+This fork also supports Jira Server/Data Center using a personal access token.
+The Jira Server mode does not add Confluence Server support.
 
 ## Features
 
@@ -26,54 +29,50 @@ A Model Context Protocol (MCP) server for integrating with Atlassian products (C
 - **Issues**: Read and search issues, get personal tasks
 - **Projects**: List and explore projects
 - **Boards & Sprints**: List boards, view sprints, track active work
-- **Comments**: Add comments to issues
+- **Comments**: List, read, add, and update issue comments
 - **Issue Creation**: Create new issues with custom fields
 - **User Management**: Get current user details
 - **Personal Dashboard**: View your open issues and sprint tasks
 
 ## Installation
 
-### Option 1: GitHub Packages (Recommended)
+### Jira Server fork: Git via npx
 
-First, configure npm to use GitHub Packages for the `@efithor` scope. Add to your `~/.npmrc`:
+Configure the MCP server to run a specific reviewed Git commit:
 
+```json
+{
+  "command": "npx",
+  "args": [
+    "--yes",
+    "--package=git+https://github.com/gorban/mcp-atlassian.git#<COMMIT_SHA>",
+    "mcp-atlassian"
+  ],
+  "env": {
+    "ATLASSIAN_BASE_URL": "https://your-jira-server.example.com",
+    "ATLASSIAN_API_TOKEN": "YOUR_JIRA_PERSONAL_ACCESS_TOKEN",
+    "JIRA_DEPLOYMENT": "server"
+  }
+}
 ```
-@efithor:registry=https://npm.pkg.github.com
-```
 
-Then install:
+Replace `<COMMIT_SHA>` with a commit containing the Git-install build hook.
+The first launch installs dependencies and builds the server; later launches use
+the npm cache. Update the pinned commit to pick up reviewed changes. npm
+installation scripts run with the MCP server's environment and permissions, so
+use only trusted commits and dependencies.
+
+### Jira Server fork: local checkout
 
 ```bash
-# Install globally
-npm install -g @efithor/mcp-atlassian
-
-# Or install locally
-npm install @efithor/mcp-atlassian
-```
-
-### Option 2: Clone and Build
-
-```bash
-# Clone this fork
-git clone https://github.com/Efithor/mcp-atlassian.git
+git clone --branch fix/jira-server-pat https://github.com/gorban/mcp-atlassian.git
 cd mcp-atlassian
-
-# Install dependencies
-npm install
-
-# Build TypeScript
+npm ci
 npm run build
 ```
 
-### Option 3: Install Directly from GitHub
-
-```bash
-# Install directly from this fork
-npm install -g github:Efithor/mcp-atlassian
-
-# Or install in your project
-npm install github:Efithor/mcp-atlassian
-```
+In your MCP client, use `node` as the command and the absolute path to this
+checkout's `dist/index.js` as its argument. Build again after pulling changes.
 
 ## Configuration
 
@@ -86,6 +85,30 @@ ATLASSIAN_BASE_URL=https://yourdomain.atlassian.net
 ATLASSIAN_EMAIL=your-email@example.com
 ATLASSIAN_API_TOKEN=your-api-token
 ```
+
+For Jira Server or Data Center, use a Jira personal access token instead:
+
+```env
+ATLASSIAN_BASE_URL=https://your-jira-server.example.com
+ATLASSIAN_API_TOKEN=your-jira-personal-access-token
+JIRA_DEPLOYMENT=server
+```
+
+Jira Server mode sends the token as a Bearer credential and uses Jira REST API
+v2. `ATLASSIAN_EMAIL` is not required for Jira Server authentication. The
+default `JIRA_DEPLOYMENT=cloud` retains the Cloud email/API-token
+authentication and REST API v3 behavior. Do not commit credentials.
+Server mode requires HTTPS, except for loopback development servers.
+
+Confluence tools are available in Cloud mode only. Jira Server mode does not
+initialize, advertise, or register them. To use Confluence Cloud alongside a
+separate Jira Server host, configure a separate MCP server instance.
+
+Server searches use `startAt`, not the Cloud-only `nextPageToken`. User
+lookups use a username or user key rather than a Cloud account ID. User
+activity history, user time tracking, and filtering current-sprint issues by
+board are not supported in Server mode; those tools return an explicit error
+instead of incomplete results.
 
 ### Getting API Token
 
@@ -101,25 +124,7 @@ Add to your Claude Desktop config file:
 - **Windows**: `%APPDATA%\Claude\claude_desktop_config.json`
 - **Linux**: `~/.config/Claude/claude_desktop_config.json`
 
-#### Option 1: After npm install -g
-
-```json
-{
-  "mcpServers": {
-    "mcp-atlassian": {
-      "command": "npx",
-      "args": ["@efithor/mcp-atlassian"],
-      "env": {
-        "ATLASSIAN_BASE_URL": "https://yourdomain.atlassian.net",
-        "ATLASSIAN_EMAIL": "your-email@example.com",
-        "ATLASSIAN_API_TOKEN": "YOUR_API_TOKEN"
-      }
-    }
-  }
-}
-```
-
-#### Option 2: From Local Clone
+#### From Local Clone
 
 ```json
 {
@@ -137,13 +142,14 @@ Add to your Claude Desktop config file:
 }
 ```
 
-**Example with typical paths:**
+Use an absolute path: MCP clients do not necessarily expand `~` in arguments.
+For example:
 ```json
 {
   "mcpServers": {
     "mcp-atlassian": {
       "command": "node",
-      "args": ["~/projects/mcp-atlassian/dist/index.js"],
+      "args": ["/Users/yourname/mcp-atlassian/dist/index.js"],
       "env": {
         "ATLASSIAN_BASE_URL": "https://yourdomain.atlassian.net",
         "ATLASSIAN_EMAIL": "your.email@company.com",
@@ -153,28 +159,6 @@ Add to your Claude Desktop config file:
   }
 }
 ```
-
-#### Option 3: Direct from GitHub using uvx (Coming Soon)
-
-You can run the server directly from GitHub without cloning:
-
-```json
-{
-  "mcpServers": {
-    "mcp-atlassian": {
-      "command": "uvx",
-      "args": ["--from", "git+https://github.com/Efithor/mcp-atlassian.git", "mcp-atlassian"],
-      "env": {
-        "ATLASSIAN_BASE_URL": "https://yourdomain.atlassian.net",
-        "ATLASSIAN_EMAIL": "your-email@example.com",
-        "ATLASSIAN_API_TOKEN": "YOUR_API_TOKEN"
-      }
-    }
-  }
-}
-```
-
-**Note:** The uvx method requires the package to be properly configured for Python packaging. This is planned for a future release.
 
 ## Available Tools
 
@@ -217,16 +201,25 @@ You can run the server directly from GitHub without cloning:
 | `list_user_jira_issues` | List issues by user role with date filtering |
 | `get_user_jira_activity` | Track user activity including comments and transitions |
 | `get_user_jira_worklog` | Get time tracking entries with formatted totals |
-| `read_jira_issue` | Read issue details by key |
+| `read_jira_issue` | Read issue details, comment summaries, linked issues, and subtasks |
 | `search_jira_issues` | Search issues using JQL |
 | `list_jira_projects` | List all accessible projects |
 | `create_jira_issue` | Create new issue |
 | `add_jira_comment` | Add comment to issue |
+| `list_jira_comments` | List an issue's comments with pagination |
+| `read_jira_comment` | Read an individual comment by ID |
+| `update_jira_comment` | Replace a comment's body by ID, forwarding its current visibility |
 | `list_jira_boards` | List accessible Scrum/Kanban boards |
 | `list_jira_sprints` | List sprints for a board |
 | `get_jira_sprint` | Get detailed sprint information |
 | `get_my_tasks_in_current_sprint` | Get your tasks in active sprints |
 | `get_my_open_issues` | Get all your open issues |
+
+Comment updates first read and forward any existing role/group restriction. The
+read and update are not atomic, so a concurrent visibility change may be lost.
+Jira Cloud can reject updates to child comments with inherited restrictions.
+Issue comment previews may not be the first comments in history; use
+`list_jira_comments` starting at offset 0 to retrieve the full history.
 
 ## Usage Examples
 
@@ -541,7 +534,7 @@ MIT License - see LICENSE file for details
 ## Support
 
 For issues and questions:
-- Create an issue in [this fork's GitHub repository](https://github.com/Efithor/mcp-atlassian/issues)
+- Create an issue in [this fork's GitHub repository](https://github.com/gorban/mcp-atlassian/issues)
 - Check [Atlassian API documentation](https://developer.atlassian.com/cloud/) for API-specific questions
 - Review [MCP documentation](https://modelcontextprotocol.io) for protocol-related topics
 
