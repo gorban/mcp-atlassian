@@ -4,7 +4,7 @@
 >
 > **Why this fork exists:** In January 2026, Atlassian removed the `/rest/api/3/search` endpoint entirely, breaking all Jira search functionality in the original package. This fork migrates to the new `/rest/api/3/search/jql` endpoint and implements the new cursor-based pagination. A [PR has been submitted](https://github.com/Vijay-Duke/mcp-atlassian/pull/73) to upstream, but as of now there are 14+ unmerged PRs in that repo.
 >
-> **Jira Server support:** build this fork from the local checkout as described below. The upstream `@efithor` package does not include these changes.
+> **Jira Server support:** use this fork from Git or a local checkout as described below. The upstream `@efithor` package does not include these changes.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
@@ -35,6 +35,30 @@ The Jira Server mode does not add Confluence Server support.
 - **Personal Dashboard**: View your open issues and sprint tasks
 
 ## Installation
+
+### Jira Server fork: Git via npx
+
+Configure the MCP server to run a specific reviewed Git commit:
+
+```json
+{
+  "command": "npx",
+  "args": [
+    "--yes",
+    "--package=git+https://github.com/gorban/mcp-atlassian.git#<COMMIT_SHA>",
+    "mcp-atlassian"
+  ],
+  "env": {
+    "ATLASSIAN_BASE_URL": "https://your-jira-server.example.com",
+    "ATLASSIAN_API_TOKEN": "YOUR_JIRA_PERSONAL_ACCESS_TOKEN",
+    "JIRA_DEPLOYMENT": "server"
+  }
+}
+```
+
+Replace `<COMMIT_SHA>` with a commit containing the Git-install build hook.
+The first launch installs dependencies and builds the server; later launches use
+the npm cache. Update the pinned commit to pick up reviewed changes.
 
 ### Jira Server fork: local checkout
 
